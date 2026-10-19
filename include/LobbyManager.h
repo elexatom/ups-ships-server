@@ -13,8 +13,8 @@
 struct RoomInfo {
     int roomId;
     std::string roomName;
-    int hostFd;
-    int guestFd; // -1 pokud cekame
+    int hostId;
+    int guestId; // -1 pokud cekame
 };
 
 class LobbyManager {
@@ -25,7 +25,7 @@ private:
 
     int nextRoomId = 1;
     std::unordered_map<int, RoomInfo> rooms; // roomId -> RoomInfo
-    std::unordered_map<std::string, int> activeNicknames; // nickname -> clientFd
+    std::unordered_map<std::string, int> activeNicknames; // nickname -> clientId
     std::unordered_map<int, std::unique_ptr<GameRoom>> activeGames;
     std::mutex lobbyMutex;
 

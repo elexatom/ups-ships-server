@@ -12,9 +12,7 @@ bool ProtocolHandler::consumeData(LobbyManager& lm, ClientContext& client, const
 
     // ochrana proti nahodnym datum
     if (client.rxBuffer.size() > MAX_BUFFER_LIMIT) {
-        std::cerr << "SECURITY - Client " <<
-            client.fd << " buffer overflow (invalid disconnect) - disconnect" <<
-            std::endl;
+        std::cerr << "[WARN] " << client.tag() << " buffer overflow" << std::endl;
         return false;
     }
 
@@ -33,8 +31,8 @@ bool ProtocolHandler::consumeData(LobbyManager& lm, ClientContext& client, const
 
             if (!isValid) {
                 client.strikeCount++;
-                std::cerr << "[ERROR] Client " <<
-                    client.fd << " sent invalid data - strike " << client.strikeCount;
+                std::cerr << "[WARN] " << client.tag() << " invalid \"" << fullMessage << "\" (strike " <<
+                    client.strikeCount << "/" << client.maxStrikes << ")" << std::endl;
 
                 if (client.strikeCount >= client.maxStrikes) {
                     client.rxBuffer.erase(0, pos + 2);
@@ -45,10 +43,7 @@ bool ProtocolHandler::consumeData(LobbyManager& lm, ClientContext& client, const
 
         client.rxBuffer.erase(0, pos + 2); // \n\r
 
-        if (disconnReq) {
-            std::cout << "[INFO] Client " << client.fd << " disconnected" << std::endl;
-            return false; // CMD LOGOUT, odpojit
-        }
+        if (disconnReq) return false; // CMD LOGOUT, odpojit
     }
 
     return true; // klient prezil

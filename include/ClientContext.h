@@ -35,6 +35,11 @@ public:
     void sendReply(const std::string_view msg) const {
         if (fd != -1) send(fd, msg.data(), msg.size(), MSG_NOSIGNAL); // aby to cely nespadlo na SIGPIPE
     }
+
+    // identifikace do logu: #id [nick]
+    std::string tag() const {
+        return "#" + std::to_string(id) + (nickname.empty() ? "" : " " + nickname);
+    }
 };
 
 #endif

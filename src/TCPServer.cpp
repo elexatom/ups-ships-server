@@ -66,7 +66,7 @@ void TCPServer::startListening() {
 void TCPServer::startSrv() {
     startListening();
     isRunning = true;
-    std::cout << "[INFO] Server running: " << serverSpecs.ipAddress << ":" << serverSpecs.port << std::endl;
+    std::cout << "[SRV] listening on " << serverSpecs.ipAddress << ":" << serverSpecs.port << std::endl;
 
     std::array<epoll_event, MAX_EPOLL_EVENTS> trigEvents{};
 
@@ -74,7 +74,7 @@ void TCPServer::startSrv() {
         const int eventCnt = epoll_wait(epollQueueFd, trigEvents.data(), MAX_EPOLL_EVENTS, -1);
 
         if (eventCnt < 0 && errno != EINTR) {
-            std::cerr << "[ERROR] epoll_wait failed" << std::endl;
+            std::cerr << "[ERR] epoll_wait failed" << std::endl;
             continue;
         }
 
@@ -97,7 +97,7 @@ void TCPServer::acceptConnection() {
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
                 break; // zadna dalsi spojeni ve fronte
             }
-            std::cerr << "[WARN] accept fail" << std::endl;
+            std::cerr << "[WARN] accept failed" << std::endl;
             break;
         }
 
@@ -108,6 +108,7 @@ void TCPServer::acceptConnection() {
                  0
             );
             close(newPeerFd);
+            std::cout << "[CONN] rejected " << inet_ntoa(clientAddr.sin_addr) << " (server full)" << std::endl;
             continue;
         }
 
@@ -120,11 +121,11 @@ void TCPServer::acceptConnection() {
 
         int cid = nextId++;
         connectedClients.emplace(
-            newPeerFd, ClientContext(newPeerFd, inet_ntoa(clientAddr.sin_addr), serverSpecs.maxStrikes, cid)
+            cid, ClientContext(newPeerFd, inet_ntoa(clientAddr.sin_addr), serverSpecs.maxStrikes, cid)
         );
+        fdToCId[newPeerFd] = cid;
 
-        std::cout << "[UPLINK] new client: "
-            << inet_ntoa(clientAddr.sin_addr) << " (ID: " << cid << ")" << std::endl;
+        std::cout << "[CONN] #" << cid << " connected from " << inet_ntoa(clientAddr.sin_addr) << std::endl;
 
         send(newPeerFd,
              Protocol::SToC::ACK_CONNECTION.data(),
@@ -135,51 +136,38 @@ void TCPServer::acceptConnection() {
 }
 
 void TCPServer::processClientData(int clientFd) {
+    const auto mapping = fdToCId.find(clientFd);
+    if (mapping == fdToCId.end()) return;
+
+    const int cid = mapping->second;
+    auto& client = connectedClients.at(cid);
     std::array<char, CHUNK_SIZE> buffer{};
 
     while (true) {
         ssize_t bytesRead = read(clientFd, buffer.data(), buffer.size());
 
-        int cid = fdToCId[clientFd];
-        auto &client = connectedClients.at(cid);
+        if (bytesRead == -1 && (errno == EAGAIN || errno == EWOULDBLOCK)) return; // vse precteno
+        if (bytesRead <= 0) break; // chyba cteni nebo odpojeni
 
-        if (bytesRead == -1) {
-            if (errno == EAGAIN || errno == EWOULDBLOCK) break; // vse precteno
-            std::cerr << "[WARN] read fail from FD " << clientFd << std::endl;
-            lm.logoutClient(client); // free nick + room
-            close(clientFd);
-            fdToCId.erase(clientFd);
-            connectedClients.erase(cid);
-            break;
-        }
-        if (bytesRead == 0) {
-            std::cout << "[DOWNLINK] client (FD: " << clientFd << ") disconnected" << std::endl;
-            lm.logoutClient(client);
-            close(clientFd);
-            fdToCId.erase(clientFd);
-            connectedClients.erase(cid);
-            break;
-        }
-
-        std::string_view rawPayload(buffer.data(), bytesRead);
-        std::cout << "[RECV] " << clientFd << ": " << rawPayload;
-        std::flush(std::cout);
-
-        if (!ProtocolHandler::consumeData(lm, client, rawPayload)) {
-            // buffer overflow, strikes nebo cmd logout -> disconnect
-            lm.logoutClient(client);
-            close(clientFd);
-            fdToCId.erase(clientFd);
-            connectedClients.erase(cid);
-            break;
-        }
+        // buffer overflow, strikes nebo cmd logout -> disconnect
+        if (!ProtocolHandler::consumeData(lm, client, std::string_view(buffer.data(), bytesRead))) break;
+        if (client.state == SessionState::IN_GAME) return; // fd prevzal GameRoom
     }
+
+    std::cout << "[CONN] " << client.tag() << " disconnected" << std::endl;
+    lm.logoutClient(client); // free nick + room
+    close(clientFd);
+    fdToCId.erase(clientFd);
+    connectedClients.erase(cid);
 }
 
 void TCPServer::stopSrv() {
     isRunning = false;
-    for (const auto& [fd, ip] : connectedClients) close(fd);
+    for (const auto& [cid, client] : connectedClients) {
+        if (client.fd != -1) close(client.fd);
+    }
     connectedClients.clear();
+    fdToCId.clear();
 
     if (mainFd != -1) close(mainFd);
     if (epollQueueFd != -1) close(epollQueueFd);

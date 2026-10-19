@@ -23,8 +23,8 @@ private:
     bool isRunning;
     LobbyManager lm;
 
-    std::unordered_map<int, ClientContext> connectedClients;
-    std::unordered_map<int, int> fdToCId;
+    std::unordered_map<int, ClientContext> connectedClients; // clientId -> ClientContext
+    std::unordered_map<int, int> fdToCId; // fd -> clientId
 
     void startListening();
     static void setNonBlocking(int fd);

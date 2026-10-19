@@ -34,11 +34,11 @@ bool LobbyManager::loginClient(ClientContext& client, std::string_view nick) {
 
     client.nickname = nickStr;
     client.state = SessionState::IN_LOBBY;
-    activeNicknames[nickStr] = client.fd;
+    activeNicknames[nickStr] = client.id;
 
     std::string ack = std::string(Protocol::SToC::ACK_LOGIN) + " " + nickStr + std::string(Protocol::DLM);
     client.sendReply(ack);
-    std::cout << "[AUTH] Client FD " << client.fd << " logged as " << nickStr << std::endl;
+    std::cout << "[AUTH] #" << client.id << " logged in as " << nickStr << std::endl;
     return true;
 }
 
@@ -55,7 +55,7 @@ void LobbyManager::sendRoomList(const ClientContext& client) const {
     std::ostringstream ostream;
     ostream << Protocol::SToC::ACK_ROOMS << " " << rooms.size();
     for (const auto& [id, room] : rooms) {
-        int count = (room.guestFd == -1) ? 1 : 2;
+        int count = (room.guestId == -1) ? 1 : 2;
         ostream << " " << id << ":" << room.roomName << ":" << count << "/2";
     }
     ostream << Protocol::DLM;
@@ -74,13 +74,13 @@ bool LobbyManager::createRoom(ClientContext& client, std::string_view roomName) 
     }
 
     int id = nextRoomId++;
-    rooms[id] = RoomInfo{id, std::string(roomName), client.fd, -1};
+    rooms[id] = RoomInfo{id, std::string(roomName), client.id, -1};
     client.state = SessionState::WAITING_IN_ROOM;
     client.currentRoomId = id;
 
     std::string ack = std::string(Protocol::SToC::ACK_JOIN) + " " + std::to_string(id) + std::string(Protocol::DLM);
     client.sendReply(ack);
-    std::cout << "[LOBBY] Room #" << id << " (" << roomName << ") by " << client.nickname << std::endl;
+    std::cout << "[LOBBY] " << client.nickname << " created room #" << id << " (" << roomName << ")" << std::endl;
     return true;
 }
 
@@ -98,13 +98,13 @@ bool LobbyManager::joinRoom(ClientContext& client, int roomId) {
     }
 
     RoomInfo& roomInfo = room->second;
-    if (roomInfo.guestFd != -1) {
+    if (roomInfo.guestId != -1) {
         client.sendReply(Protocol::SToC::ERR_ROOM_FULL);
         return true;
     }
 
-    roomInfo.guestFd = client.fd;
-    ClientContext& hostClient = clients->at(roomInfo.hostFd);
+    roomInfo.guestId = client.id;
+    ClientContext& hostClient = clients->at(roomInfo.hostId);
 
     hostClient.state = SessionState::IN_GAME;
     client.state = SessionState::IN_GAME;
@@ -138,10 +138,6 @@ bool LobbyManager::joinRoom(ClientContext& client, int roomId) {
 
     game->start();
     activeGames[roomId] = std::move(game);
-
-    std::cout << "[LOBBY] Client " << client.nickname << " joined " << roomInfo.roomName << std::endl;
-    std::cout << "[GMANAGER] Starting game " << roomInfo.roomId << std::endl;
-
     return true;
 }
 
@@ -151,6 +147,7 @@ bool LobbyManager::leaveRoom(ClientContext& client) {
         return false;
     }
 
+    std::cout << "[LOBBY] " << client.nickname << " left room #" << client.currentRoomId << std::endl;
     rooms.erase(client.currentRoomId);
     client.currentRoomId = -1;
     client.state = SessionState::IN_LOBBY;
@@ -167,13 +164,11 @@ bool LobbyManager::reconnectClient(ClientContext& client, std::string_view nick)
             client.nickname = nickName;
             client.state = SessionState::IN_GAME;
             client.currentRoomId = id;
-            activeNicknames[nickName] = client.fd;
+            activeNicknames[nickName] = client.id;
 
             // odregistrujeme noveho klienta z hlavniho epollu, protoze si ho bere GameRoom
             epoll_event dummy{};
             epoll_ctl(mainEpollFD, EPOLL_CTL_DEL, client.fd, &dummy);
-
-            std::cout << "[RECONNECT] Client " << nickName << " rejoined Room #" << id << std::endl;
             return true;
         }
     }
