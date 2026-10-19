@@ -93,11 +93,21 @@ bool LobbyManager::createRoom(ClientContext& client, std::string_view roomName) 
 }
 
 bool LobbyManager::joinRoom(ClientContext& client, int roomId) {
-    std::lock_guard lock(lobbyMutex);
+    // dohrane hry nicit mimo lobbyMutex
+    // destruktor joinuje vlakno, ktere muze cekat na zamek v gameEndCallback
+    std::vector<std::unique_ptr<GameRoom>> finishedGames;
+    {
+        std::lock_guard lock(lobbyMutex);
+        for (auto it = activeGames.begin(); it != activeGames.end();) {
+            if (it->second->isFinished()) {
+                finishedGames.push_back(std::move(it->second));
+                it = activeGames.erase(it);
+            } else ++it;
+        }
+    }
+    finishedGames.clear();
 
-    std::erase_if(activeGames, [](const auto& item) {
-        return item.second->isFinished();
-    });
+    std::lock_guard lock(lobbyMutex);
 
     auto room = rooms.find(roomId);
     if (room == rooms.end()) {
