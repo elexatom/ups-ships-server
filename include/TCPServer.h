@@ -30,6 +30,7 @@ private:
     static void setNonBlocking(int fd);
     void acceptConnection();
     void processClientData(int clientFd);
+    void removeClient(int cid);
 
 public:
     TCPServer(const ServerConfig& specs);

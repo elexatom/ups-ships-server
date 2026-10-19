@@ -48,6 +48,7 @@ private:
     std::atomic<ClientContext*> reconPlayer{nullptr};
     std::string syncState(ClientContext* player);
 
+    std::function<void(int)> clientDropCallback; // kontext, ktery uz GameRoom nepouziva
     std::function<void(int, int, int)> gameEndCallback;
     std::jthread worker;
 
@@ -63,7 +64,7 @@ private:
 
 public:
     GameRoom(int id, int lobbyEpollFD, ClientContext* p1, ClientContext* p2,
-             std::function<void(int, int, int)> onEnd);
+             std::function<void(int)> onDrop, std::function<void(int, int, int)> onEnd);
     ~GameRoom();
 
     void start();

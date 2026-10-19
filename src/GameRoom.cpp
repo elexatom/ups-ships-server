@@ -11,9 +11,10 @@
 #include "Protocol.h"
 
 GameRoom::GameRoom(int id, int lobbyEpollFD, ClientContext* p1, ClientContext* p2,
-                   std::function<void(int, int, int)> onEnd) :
-    roomId(id), lobbyEpollFD(lobbyEpollFD), host(p1), guest(p2),
-    phase(RoomPhase::GAME_SETUP), actualPlayer(p1), gameEndCallback(std::move(onEnd)) {
+                   std::function<void(int)> onDrop, std::function<void(int, int, int)> onEnd)
+    : roomId(id), lobbyEpollFD(lobbyEpollFD), host(p1), guest(p2),
+      phase(RoomPhase::GAME_SETUP), actualPlayer(p1),
+      clientDropCallback(std::move(onDrop)), gameEndCallback(std::move(onEnd)) {
     for (int y = 0; y < 10; y++) {
         hostBoard[y].fill('=');
         guestBoard[y].fill('=');
@@ -63,12 +64,14 @@ void GameRoom::gameLoop(std::stop_token stop) {
         ClientContext* newClient = reconPlayer.exchange(nullptr); // kontrola reconnectu
         if (newClient != nullptr) {
             // fd handoff
+            const int oldCid = disconPlayer->id;
             if (host == disconPlayer) host = newClient;
             else guest = newClient;
             if (actualPlayer == disconPlayer) actualPlayer = newClient;
 
             disconPlayer = nullptr;
             disconCounter = 0;
+            if (clientDropCallback) clientDropCallback(oldCid); // stary kontext uz nikdo nepouziva
 
             ev.data.fd = newClient->fd;
             epoll_ctl(roomEpollFD, EPOLL_CTL_ADD, newClient->fd, &ev);
@@ -93,7 +96,8 @@ void GameRoom::gameLoop(std::stop_token stop) {
         if (phase == RoomPhase::PAUSED_DISCONNECT) {
             disconCounter++;
             if (disconCounter > 60) {
-                std::cout << "[R#" << roomId << "] " << disconPlayer->nickname << " timed out, game aborted" << std::endl;
+                std::cout << "[R#" << roomId << "] " << disconPlayer->nickname << " timed out, game aborted" <<
+                    std::endl;
                 ClientContext* opp = (disconPlayer == host) ? guest : host;
                 opp->sendReply(Protocol::SToC::EVT_GAME_ABORT);
                 phase = RoomPhase::FINISHED;
@@ -116,7 +120,8 @@ void GameRoom::gameLoop(std::stop_token stop) {
                 }
 
                 if (n == 0) {
-                    std::cout << "[R#" << roomId << "] " << activePlr->nickname << " disconnected, game paused" << std::endl;
+                    std::cout << "[R#" << roomId << "] " << activePlr->nickname << " disconnected, game paused" <<
+                        std::endl;
                     opp->sendReply(Protocol::SToC::EVT_OPP_DISC);
 
                     epoll_event dummy{}; // WSL buguje bez tohohle
@@ -139,7 +144,8 @@ void GameRoom::gameLoop(std::stop_token stop) {
                     close(activeFd);
                     phase = RoomPhase::FINISHED;
                     activePlr->fd = -1;
-                    if (activePlr == host) deadCid1 = host->id; else deadCid2 = guest->id;
+                    if (activePlr == host) deadCid1 = host->id;
+                    else deadCid2 = guest->id;
                     break;
                 }
             }

@@ -9,6 +9,7 @@
 #include <mutex>
 #include <sstream>
 #include <ostream>
+#include <utility>
 #include <sys/epoll.h>
 
 #include "Protocol.h"
@@ -46,9 +47,16 @@ void LobbyManager::logoutClient(ClientContext& client) {
     if (client.state == SessionState::WAITING_IN_ROOM) {
         rooms.erase(client.currentRoomId);
     }
-    if (!client.nickname.empty()) {
-        activeNicknames.erase(client.nickname);
+    // nick uvolnit jen pokud patri tomuto klientovi (po reconnectu ho vlastni novy kontext)
+    auto nick = activeNicknames.find(client.nickname);
+    if (nick != activeNicknames.end() && nick->second == client.id) {
+        activeNicknames.erase(nick);
     }
+}
+
+std::vector<int> LobbyManager::takeDroppedClients() {
+    std::lock_guard lock(lobbyMutex);
+    return std::exchange(droppedClients, {});
 }
 
 void LobbyManager::sendRoomList(const ClientContext& client) const {
@@ -121,18 +129,16 @@ bool LobbyManager::joinRoom(ClientContext& client, int roomId) {
     // vytvoreni vlakna pro GameRoom
     auto game = std::make_unique<GameRoom>(
         roomId, mainEpollFD, &hostClient, &client,
+        [this](int cid) {
+            std::lock_guard cbLock(this->lobbyMutex);
+            this->droppedClients.push_back(cid);
+        },
         [this](int finishedRoomId, int deadCid1, int deadCid2) {
             std::lock_guard cbLock(this->lobbyMutex);
             this->rooms.erase(finishedRoomId);
 
-            if (deadCid1 != -1 && clients->contains(deadCid1)) {
-                this->logoutClient(clients->at(deadCid1));
-                clients->erase(deadCid1);
-            }
-            if (deadCid2 != -1 && clients->contains(deadCid2)) {
-                this->logoutClient(clients->at(deadCid2));
-                clients->erase(deadCid2);
-            }
+            if (deadCid1 != -1) this->droppedClients.push_back(deadCid1);
+            if (deadCid2 != -1) this->droppedClients.push_back(deadCid2);
         }
     );
 

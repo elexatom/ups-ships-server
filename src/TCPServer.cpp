@@ -78,6 +78,8 @@ void TCPServer::startSrv() {
             continue;
         }
 
+        for (int cid : lm.takeDroppedClients()) removeClient(cid); // klienti uvolneni z GameRoom
+
         for (int i = 0; i < eventCnt; i++) {
             int activeFd = trigEvents[i].data.fd;
 
@@ -155,10 +157,17 @@ void TCPServer::processClientData(int clientFd) {
     }
 
     std::cout << "[CONN] " << client.tag() << " disconnected" << std::endl;
-    lm.logoutClient(client); // free nick + room
-    close(clientFd);
-    fdToCId.erase(clientFd);
-    connectedClients.erase(cid);
+    removeClient(cid);
+}
+
+void TCPServer::removeClient(int cid) {
+    const auto it = connectedClients.find(cid);
+    if (it == connectedClients.end()) return;
+
+    lm.logoutClient(it->second); // free nick + room
+    if (it->second.fd != -1) close(it->second.fd);
+    std::erase_if(fdToCId, [cid](const auto& entry) { return entry.second == cid; });
+    connectedClients.erase(it);
 }
 
 void TCPServer::stopSrv() {
