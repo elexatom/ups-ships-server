@@ -1,0 +1,186 @@
+//
+// Tomas Elexa
+//
+
+#include "TCPServer.h"
+#include <iostream>
+#include <arpa/inet.h>
+#include <unistd.h>
+#include <stdexcept>
+#include <fcntl.h>
+#include <array>
+
+#include "ProtocolHandler.h"
+#include "LobbyManager.h"
+
+constexpr int MAX_EPOLL_EVENTS = 64;
+constexpr int CHUNK_SIZE = 1024;
+
+TCPServer::TCPServer(const ServerConfig& specs) :
+    serverSpecs(specs), mainFd(-1), epollQueueFd(-1),
+    isRunning(false), lm(specs.maxRooms) {}
+
+TCPServer::~TCPServer() {
+    stopSrv();
+}
+
+void TCPServer::setNonBlocking(int fd) {
+    const int flags = fcntl(fd, F_GETFL, 0);
+    if (flags == -1) throw std::runtime_error("socket fail - unable to read flags");
+    if (fcntl(fd, F_SETFL, flags | O_NONBLOCK) == -1) {
+        throw std::runtime_error("socket fail - unable to set non-blocking");
+    }
+}
+
+void TCPServer::startListening() {
+    mainFd = socket(AF_INET, SOCK_STREAM, 0);
+    if (mainFd < 0) throw std::runtime_error("socket fail");
+
+    int opt = 1;
+    setsockopt(mainFd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(serverSpecs.port);
+    inet_pton(AF_INET, serverSpecs.ipAddress.c_str(), &addr.sin_addr);
+
+    if (bind(mainFd, (struct sockaddr*)&addr, sizeof(addr)) < 0) throw std::runtime_error("main socket bind fail");
+    if (listen(mainFd, serverSpecs.maxPlayers)) throw std::runtime_error("listen fail");
+
+    setNonBlocking(mainFd);
+
+    epollQueueFd = epoll_create1(0);
+    if (epollQueueFd < 0) throw std::runtime_error("epoll queue init fail");
+
+    epoll_event event{};
+    event.data.fd = mainFd;
+    event.events = EPOLLIN | EPOLLET;
+
+    if (epoll_ctl(epollQueueFd, EPOLL_CTL_ADD, mainFd, &event) < 0) {
+        throw std::runtime_error("epoll queue add fail");
+    }
+
+    lm.bindServerContext(epollQueueFd, connectedClients);
+}
+
+void TCPServer::startSrv() {
+    startListening();
+    isRunning = true;
+    std::cout << "[INFO] Server running: " << serverSpecs.ipAddress << ":" << serverSpecs.port << std::endl;
+
+    std::array<epoll_event, MAX_EPOLL_EVENTS> trigEvents{};
+
+    while (isRunning) {
+        const int eventCnt = epoll_wait(epollQueueFd, trigEvents.data(), MAX_EPOLL_EVENTS, -1);
+
+        if (eventCnt < 0 && errno != EINTR) {
+            std::cerr << "[ERROR] epoll_wait failed" << std::endl;
+            continue;
+        }
+
+        for (int i = 0; i < eventCnt; i++) {
+            int activeFd = trigEvents[i].data.fd;
+
+            if (activeFd == mainFd) acceptConnection();
+            else processClientData(activeFd);
+        }
+    }
+}
+
+void TCPServer::acceptConnection() {
+    while (true) {
+        sockaddr_in clientAddr{};
+        socklen_t clientAddrLen = sizeof(clientAddr);
+        int newPeerFd = accept(mainFd, (struct sockaddr*)&clientAddr, &clientAddrLen);
+
+        if (newPeerFd < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                break; // zadna dalsi spojeni ve fronte
+            }
+            std::cerr << "[WARN] accept fail" << std::endl;
+            break;
+        }
+
+        if (connectedClients.size() >= static_cast<size_t>(serverSpecs.maxPlayers)) {
+            send(newPeerFd,
+                 Protocol::SToC::REJECT_FULL.data(),
+                 Protocol::SToC::REJECT_FULL.size(),
+                 0
+            );
+            close(newPeerFd);
+            continue;
+        }
+
+        setNonBlocking(newPeerFd);
+
+        epoll_event event{};
+        event.data.fd = newPeerFd;
+        event.events = EPOLLIN | EPOLLET | EPOLLRDHUP;
+        epoll_ctl(epollQueueFd, EPOLL_CTL_ADD, newPeerFd, &event);
+
+        int cid = nextId++;
+        connectedClients.emplace(
+            newPeerFd, ClientContext(newPeerFd, inet_ntoa(clientAddr.sin_addr), serverSpecs.maxStrikes, cid)
+        );
+
+        std::cout << "[UPLINK] new client: "
+            << inet_ntoa(clientAddr.sin_addr) << " (ID: " << cid << ")" << std::endl;
+
+        send(newPeerFd,
+             Protocol::SToC::ACK_CONNECTION.data(),
+             Protocol::SToC::ACK_CONNECTION.size(),
+             0
+        );
+    }
+}
+
+void TCPServer::processClientData(int clientFd) {
+    std::array<char, CHUNK_SIZE> buffer{};
+
+    while (true) {
+        ssize_t bytesRead = read(clientFd, buffer.data(), buffer.size());
+
+        int cid = fdToCId[clientFd];
+        auto &client = connectedClients.at(cid);
+
+        if (bytesRead == -1) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) break; // vse precteno
+            std::cerr << "[WARN] read fail from FD " << clientFd << std::endl;
+            lm.logoutClient(client); // free nick + room
+            close(clientFd);
+            fdToCId.erase(clientFd);
+            connectedClients.erase(cid);
+            break;
+        }
+        if (bytesRead == 0) {
+            std::cout << "[DOWNLINK] client (FD: " << clientFd << ") disconnected" << std::endl;
+            lm.logoutClient(client);
+            close(clientFd);
+            fdToCId.erase(clientFd);
+            connectedClients.erase(cid);
+            break;
+        }
+
+        std::string_view rawPayload(buffer.data(), bytesRead);
+        std::cout << "[RECV] " << clientFd << ": " << rawPayload;
+        std::flush(std::cout);
+
+        if (!ProtocolHandler::consumeData(lm, client, rawPayload)) {
+            // buffer overflow, strikes nebo cmd logout -> disconnect
+            lm.logoutClient(client);
+            close(clientFd);
+            fdToCId.erase(clientFd);
+            connectedClients.erase(cid);
+            break;
+        }
+    }
+}
+
+void TCPServer::stopSrv() {
+    isRunning = false;
+    for (const auto& [fd, ip] : connectedClients) close(fd);
+    connectedClients.clear();
+
+    if (mainFd != -1) close(mainFd);
+    if (epollQueueFd != -1) close(epollQueueFd);
+}
