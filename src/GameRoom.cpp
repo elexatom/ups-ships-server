@@ -296,6 +296,21 @@ bool GameRoom::handlePlacement(ClientContext& sender, std::string_view shipData)
                 return false;
             }
 
+            // zakaz dotyku s jinou lodi
+            for (int dy = -1; dy <= 1; dy++) {
+                for (int dx = -1; dx <= 1; dx++) {
+                    int nx = cx + dx;
+                    int ny = cy + dy;
+                    if (nx >= 0 && nx < 10 && ny >= 0 && ny < 10) {
+                        char n = board[ny][nx];
+                        if (n != '=' && n != '0' + shipId) {
+                            sender.sendReply(Protocol::SToC::ERR_SHIPS_FAIL);
+                            return false;
+                        }
+                    }
+                }
+            }
+
             board[cy][cx] = '0' + shipId;
             shipCells++;
         }
@@ -357,7 +372,28 @@ bool GameRoom::handleFire(ClientContext& sender, std::string_view xPos, std::str
         int id = cell - '0';
         targetHealth[id]--;
 
-        result = (targetHealth[id] == 0) ? "SUNK" : "HIT";
+        if (targetHealth[id] == 0) {
+            result = "SUNK";
+
+            for (int dir = 0; dir < 4; dir++) {
+                int dx = (dir == 0) ? 1 : (dir == 1) ? -1 : 0;
+                int dy = (dir == 2) ? 1 : (dir == 3) ? -1 : 0;
+                int cx = x, cy = y;
+                while (cx >= 0 && cx < 10 && cy >= 0 && cy < 10 && targetBoard[cy][cx] == 'X') {
+                    for (int ny = cy - 1; ny <= cy + 1; ny++) {
+                        for (int nx = cx - 1; nx <= cx + 1; nx++) {
+                            if (nx >= 0 && nx < 10 && ny >= 0 && ny < 10 && targetBoard[ny][nx] == '=') {
+                                targetBoard[ny][nx] = 'O';
+                            }
+                        }
+                    }
+                    cx += dx;
+                    cy += dy;
+                }
+            }
+        } else {
+            result = "HIT";
+        }
     } else if (cell == '=') {
         targetBoard[y][x] = 'O';
     }

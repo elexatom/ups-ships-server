@@ -15,14 +15,14 @@ namespace Protocol {
         constexpr std::string_view ACK_CONNECTION   = "CMD ACK CONNECTION\r\n";
         constexpr std::string_view REJECT_FULL      = "CMD REJECT FULL\r\n";
         constexpr std::string_view ACK_PONG         = "ACK PONG\r\n";
-        constexpr std::string_view ACK_LOGOUT       = "ACK LOGOUT\r\n";
-        constexpr std::string_view ACK_ROOM_LEFT    = "ACK LEFT\r\n";
-        constexpr std::string_view ACK_LOGIN        = "ACK LOGIN";
-        constexpr std::string_view ACK_ROOMS        = "ACK ROOMS";
-        constexpr std::string_view ACK_JOIN         = "ACK ROOM_JOINED";
+        constexpr std::string_view ACK_LOGOUT       = "ACK LOGOUT\r\n";         // OK
+        constexpr std::string_view ACK_ROOM_LEFT    = "ACK LEFT\r\n";           // OK
+        constexpr std::string_view ACK_LOGIN        = "ACK LOGIN";              // OK
+        constexpr std::string_view ACK_ROOMS        = "ACK ROOMS";              // OK
+        constexpr std::string_view ACK_JOIN         = "ACK ROOM_JOINED";        // OK
         constexpr std::string_view ACK_SHIPS_OK     = "ACK SHIPS_OK\r\n";
         constexpr std::string_view ACK_FIRE_RES     = "ACK FIRE_RES";
-        constexpr std::string_view ACK_RECONNECT    = "ACK RECONNECT\r\n";
+        constexpr std::string_view ACK_RECONNECT    = "ACK RECONNECT\r\n";      // OK
 
 
         constexpr std::string_view EVT_GAME_START   = "EVT GAME_START";
@@ -52,13 +52,13 @@ namespace Protocol {
     // definice prefixu nebo zprav od klienta
     namespace OpCode {
         constexpr std::string_view PREFIX       = "CMD";
-        constexpr std::string_view LOGIN        = "LOGIN";
-        constexpr std::string_view LOGOUT       = "LOGOUT";
+        constexpr std::string_view LOGIN        = "LOGIN";          // OK
+        constexpr std::string_view LOGOUT       = "LOGOUT";         // OK
         constexpr std::string_view PING         = "PING";
-        constexpr std::string_view LIST_ROOMS   = "LIST_ROOMS";
-        constexpr std::string_view CREATE_ROOM  = "CREATE_ROOM";
-        constexpr std::string_view JOIN_ROOM    = "JOIN_ROOM";
-        constexpr std::string_view LEAVE_ROOM   = "LEAVE_ROOM";
+        constexpr std::string_view LIST_ROOMS   = "LIST_ROOMS";     // OK
+        constexpr std::string_view CREATE_ROOM  = "CREATE_ROOM";    // OK
+        constexpr std::string_view JOIN_ROOM    = "JOIN_ROOM";      // OK
+        constexpr std::string_view LEAVE_ROOM   = "LEAVE_ROOM";     // OK
         constexpr std::string_view RECONNECT    = "RECONNECT";
         constexpr std::string_view PLACE_SHIPS  = "PLACE_SHIPS";
         constexpr std::string_view FIRE         = "FIRE";
