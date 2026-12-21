@@ -1,7 +1,3 @@
-//
-// Created by elexa on 10/13/2026.
-//
-
 #ifndef PROTOCOL_HANDLER_H
 #define PROTOCOL_HANDLER_H
 
@@ -12,14 +8,13 @@
 #include "ClientContext.h"
 #include "LobbyManager.h"
 
-// Spolecne zpracovani prichozich zprav (lobby i herni vlakna).
+// Spolecne zpracovani prichozich zprav (lobby i herni vlakna)
 class ProtocolHandler {
 public:
-    // hlavni entrypoint volany TCPServerem::processClientData
     // vraci false, kdyz ma byt klient odpojen (cizi data, prilis chyb, LOGOUT)
     static bool consumeData(LobbyManager& lm, ClientContext& client, std::string_view rawData);
 
-    // vyjme z bufferu prvni kompletni radek (bez \n a pripadneho \r), false = zadny kompletni radek
+    // vyjme z bufferu prvni kompletni radek, false = zadny kompletni radek
     static bool nextLine(std::string& buffer, std::string& line);
 
     // rozdeli text podle oddelovace, prazdne casti vynecha

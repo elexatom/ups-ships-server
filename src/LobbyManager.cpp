@@ -1,7 +1,3 @@
-//
-// Created by elexa on 10/16/2026.
-//
-
 #include "LobbyManager.h"
 
 #include <algorithm>
@@ -11,6 +7,7 @@
 
 #include "Protocol.h"
 
+// overi, zda je vlaidni identifikator (prezdivka, nazev mistnosti)
 bool LobbyManager::isValidIdentifier(std::string_view idf) {
     if (idf.length() < 3 || idf.length() > 16) return false;
     return std::ranges::all_of(idf, [](unsigned char c) {
@@ -18,6 +15,7 @@ bool LobbyManager::isValidIdentifier(std::string_view idf) {
     });
 }
 
+// zpracuje prihlaseni klienta, overi format a dostupnost prezdivky nebo zahaji navrat do rozehrane hry
 bool LobbyManager::loginClient(ClientContext& client, std::string_view nick) {
     if (!isValidIdentifier(nick)) {
         client.sendReply(Protocol::SToC::ERR_NICK_FORMAT);
@@ -29,7 +27,7 @@ bool LobbyManager::loginClient(ClientContext& client, std::string_view nick) {
 
     if (activeNicknames.contains(nickStr)) {
         client.sendReply(Protocol::SToC::ERR_NICK_TAKEN);
-        return true; // neni poruseni protokolu (klient po vypadku zkousi znovu, nez server stare spojeni zahodi)
+        return true; // neni poruseni protokolu
     }
 
     client.nickname = nickStr;
@@ -42,7 +40,7 @@ bool LobbyManager::loginClient(ClientContext& client, std::string_view nick) {
     return true;
 }
 
-// Pokud hra ceka na navrat hrace s touto prezdivkou, preda ji novy kontext. Odpovi uz herni vlakno.
+// pokud hra ceka na navrat hrace s touto prezdivkou, preda ji novy kontext (odpovi uz herni vlakno)
 bool LobbyManager::rejoinGame(ClientContext& client, const std::string& nick) {
     for (auto& [roomId, game] : activeGames) {
         if (!game->hasPlayer(nick)) continue;
@@ -59,7 +57,7 @@ bool LobbyManager::rejoinGame(ClientContext& client, const std::string& nick) {
         }
 
         epoll_event dummy{};
-        epoll_ctl(mainEpollFD, EPOLL_CTL_DEL, client.fd, &dummy); // soket dal cte herni vlakno
+        epoll_ctl(mainEpollFD, EPOLL_CTL_DEL, client.fd, &dummy); // socket dal cte herni vlakno
         activeNicknames[nick] = client.id;
         std::cout << "[AUTH] #" << client.id << " " << nick << " returns to room #" << roomId << std::endl;
         return true;
@@ -67,17 +65,19 @@ bool LobbyManager::rejoinGame(ClientContext& client, const std::string& nick) {
     return false;
 }
 
+// odhlasi klienta, odstrani jim vytvorenou cekajici mistnost a uvolni jeho prezdivku
 void LobbyManager::logoutClient(ClientContext& client) {
     if (client.state == SessionState::WAITING_IN_ROOM) {
         rooms.erase(client.currentRoomId);
     }
-    // nick uvolnit jen pokud patri tomuto klientovi (po reconnectu ho vlastni novy kontext)
+
     auto nick = activeNicknames.find(client.nickname);
     if (nick != activeNicknames.end() && nick->second == client.id) {
         activeNicknames.erase(nick);
     }
 }
 
+// sestavi a odesle klientovi seznam vsech existujicich mistnosti a jejich obsazenost
 void LobbyManager::sendRoomList(const ClientContext& client) const {
     std::ostringstream ostream;
     ostream << Protocol::SToC::ACK_ROOMS << " " << rooms.size();
@@ -89,6 +89,7 @@ void LobbyManager::sendRoomList(const ClientContext& client) const {
     client.sendReply(ostream.str());
 }
 
+// vytvori novou herni mistnost s danym nazvem a nastavi klienta jako cekajiciho hostitele
 bool LobbyManager::createRoom(ClientContext& client, std::string_view roomName) {
     if (!isValidIdentifier(roomName)) {
         client.sendReply(Protocol::SToC::ERR_SYNTAX);
@@ -111,6 +112,7 @@ bool LobbyManager::createRoom(ClientContext& client, std::string_view roomName) 
     return true;
 }
 
+// pripoji klienta jako hosta do existujici mistnosti a spusti herni instanci ve vlastnim vlakne
 bool LobbyManager::joinRoom(ClientContext& client, int roomId) {
     auto room = rooms.find(roomId);
     if (room == rooms.end()) {
@@ -134,7 +136,7 @@ bool LobbyManager::joinRoom(ClientContext& client, int roomId) {
     std::string ack = std::string(Protocol::SToC::ACK_JOIN) + " " + std::to_string(roomId) + std::string(Protocol::DLM);
     client.sendReply(ack);
 
-    // fd handoff - sokety hracu od ted cte herni vlakno
+    // fd handoff - sockety hracu od ted cte herni vlakno
     epoll_event dummy{};
     epoll_ctl(mainEpollFD, EPOLL_CTL_DEL, hostClient.fd, &dummy);
     epoll_ctl(mainEpollFD, EPOLL_CTL_DEL, client.fd, &dummy);
@@ -158,6 +160,7 @@ bool LobbyManager::joinRoom(ClientContext& client, int roomId) {
     return true;
 }
 
+// umozni hostiteli opustit a zrusit cekajici herni mistnost a vrati ho zpet do lobby
 bool LobbyManager::leaveRoom(ClientContext& client) {
     if (client.state != SessionState::WAITING_IN_ROOM) {
         client.sendReply(Protocol::SToC::ERR_BAD_STATE);
@@ -172,6 +175,7 @@ bool LobbyManager::leaveRoom(ClientContext& client) {
     return true;
 }
 
+// zpracuje udalosti z hernich vlaken, uklidi dobehle hry, vrati hrace do epollu lobby a vrati seznam odpojenych klientu
 std::vector<int> LobbyManager::processGameEvents() {
     std::vector<int> finished;
     std::vector<int> returned;
@@ -185,7 +189,7 @@ std::vector<int> LobbyManager::processGameEvents() {
 
     for (int roomId : finished) {
         rooms.erase(roomId);
-        activeGames.erase(roomId); // vlakno uz dobehlo (onEnd je jeho posledni krok), destruktor ho jen joinne
+        activeGames.erase(roomId); // vlakno uz dobehlo
     }
 
     for (int cid : returned) { // navrat hracu do lobby

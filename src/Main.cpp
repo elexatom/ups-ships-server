@@ -1,5 +1,4 @@
 #include <iostream>
-#include <stdexcept>
 
 #include "Protocol.h"
 #include "TCPServer.h"

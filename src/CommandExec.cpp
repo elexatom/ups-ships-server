@@ -1,12 +1,13 @@
-//
-// Created by elexa on 10/19/2026.
-//
-
 #include "CommandExec.h"
 #include "Protocol.h"
 
-bool CommandExec::dispatch(ClientContext& client, LobbyManager& lm, const std::vector<std::string_view>& tokens,
-                           bool& disconn) {
+// Dispatcher prichozich zprav dle stavu hry
+bool CommandExec::dispatch(
+    ClientContext& client,
+    LobbyManager& lm,
+    const std::vector<std::string_view>& tokens,
+    bool& disconn
+) {
     disconn = false;
 
     // CMD <OPCODE>
@@ -17,6 +18,7 @@ bool CommandExec::dispatch(ClientContext& client, LobbyManager& lm, const std::v
 
     std::string_view op = tokens[1];
 
+    // PING
     if (op == Protocol::OpCode::PING && tokens.size() == 2) {
         client.sendReply(Protocol::SToC::ACK_PONG);
         return true;
@@ -24,7 +26,7 @@ bool CommandExec::dispatch(ClientContext& client, LobbyManager& lm, const std::v
 
     switch (client.state) {
         case SessionState::CONNECTED: {
-            // LOGIN slouzi i pro navrat do rozehrane hry (po vypadku nebo padu klienta)
+            // LOGIN slouzi i pro navrat do rozehrane hry
             if (op == Protocol::OpCode::LOGIN && tokens.size() == 3) {
                 return lm.loginClient(client, tokens[2]);
             }
@@ -65,9 +67,9 @@ bool CommandExec::dispatch(ClientContext& client, LobbyManager& lm, const std::v
             return false;
 
         case SessionState::IN_GAME: {
-            return true; // sem se nedostane, zpravy hracu ve hre cte herni vlakno
+            return true; // zpravy hracu ve hre cte herni vlakno
         }
     }
 
-    return false;
+    return false; // poruseni protokolu
 }

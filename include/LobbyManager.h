@@ -1,7 +1,3 @@
-//
-// Created by elexa on 10/16/2026.
-//
-
 #ifndef LOBBY_MANAGER_H
 #define LOBBY_MANAGER_H
 
@@ -20,7 +16,7 @@ struct RoomInfo {
     int guestId; // -1 pokud cekame
 };
 
-// Lobby: prihlaseni, mistnosti a zakladani her. Vsechno krome front udalosti pouziva jen hlavni vlakno.
+// Lobby: prihlaseni, mistnosti a zakladani her
 class LobbyManager {
 private:
     int maxRoomsLimit;

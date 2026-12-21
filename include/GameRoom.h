@@ -1,7 +1,3 @@
-//
-// Created by elexa on 10/19/2026.
-//
-
 #ifndef GAME_ROOM_H
 #define GAME_ROOM_H
 
@@ -18,13 +14,12 @@
 
 enum class RoomPhase {
     GAME_SETUP, // hraci rozmistuji lode
-    BATTLE, // stridani tahu
-    FINISHED
+    BATTLE,     // stridani tahu
+    FINISHED    // konec hry
 };
 
-// Jedna hra dvou hracu ve vlastnim vlakne.
-// Po dobu hry vlakno vlastni ClientContexty obou hracu (cte jejich sokety). Hlavni vlakno je dostane
-// zpet az pres callback onEnd, se hrou sdili jen nemenne prezdivky a reconnect (pod reconMutex).
+// jedna hra dvou hracu ve vlastnim vlakne
+// - vlakno vlastni ClientContexty obou hracu (cte jejich sokety)
 class GameRoom {
 public:
     using Board = std::array<std::array<char, Protocol::BOARD_SIZE>, Protocol::BOARD_SIZE>;

@@ -1,10 +1,7 @@
-//
-// Tomas Elexa
-//
-
 #include "TCPServer.h"
 #include <iostream>
 #include <arpa/inet.h>
+#include <sys/epoll.h>
 #include <unistd.h>
 #include <stdexcept>
 #include <fcntl.h>
@@ -16,14 +13,17 @@
 constexpr int MAX_EPOLL_EVENTS = 64;
 constexpr int CHUNK_SIZE = 1024;
 
+// inicializuje TCP server se zadanou konfiguraci
 TCPServer::TCPServer(const ServerConfig& specs) :
     serverSpecs(specs), mainFd(-1), epollQueueFd(-1),
     isRunning(false), lm(specs.maxRooms) {}
 
+// destruktor serveru, zajisti korektni ukonceni behu a uvolneni vsech sitovych prostredku
 TCPServer::~TCPServer() {
     stopSrv();
 }
 
+// nastavi zadany socket fd do neblokujiciho rezimu
 void TCPServer::setNonBlocking(int fd) {
     const int flags = fcntl(fd, F_GETFL, 0);
     if (flags == -1) throw std::runtime_error("socket fail - unable to read flags");
@@ -32,6 +32,7 @@ void TCPServer::setNonBlocking(int fd) {
     }
 }
 
+// vytvori a nabinduje hlavni naslouchaci socket, nastavi epoll frontu a propoji lobby se serverem
 void TCPServer::startListening() {
     mainFd = socket(AF_INET, SOCK_STREAM, 0);
     if (mainFd < 0) throw std::runtime_error("socket fail");
@@ -65,6 +66,7 @@ void TCPServer::startListening() {
     lm.bindServerContext(epollQueueFd, connectedClients);
 }
 
+// spusti hlavni serverovou smycku, ktera pomoci epoll obsluhuje prichozi spojeni a data klientu
 void TCPServer::startSrv() {
     startListening();
     isRunning = true;
@@ -93,7 +95,7 @@ void TCPServer::startSrv() {
     }
 }
 
-// klient mimo hru, od ktereho dlouho nic neprislo (ani PING), je mrtvy nebo to neni nas klient
+// odpoji neaktivni klienty mimo hru, kteri po stanoveny cas neposlali zadnou zpravu
 void TCPServer::removeIdleClients() {
     const auto now = std::chrono::steady_clock::now();
     std::vector<int> idle;
@@ -110,6 +112,7 @@ void TCPServer::removeIdleClients() {
     }
 }
 
+// prijima nova prichozi TCP spojeni, vytvari kontexty klientu a registruje je do epoll
 void TCPServer::acceptConnection() {
     while (true) {
         sockaddr_in clientAddr{};
@@ -150,6 +153,7 @@ void TCPServer::acceptConnection() {
     }
 }
 
+// cte prichozi data od klienta ze soketu a predava je ke zpracovani protokolu
 void TCPServer::processClientData(int clientFd) {
     const auto mapping = fdToCId.find(clientFd);
     if (mapping == fdToCId.end()) return;
@@ -175,6 +179,7 @@ void TCPServer::processClientData(int clientFd) {
     removeClient(cid);
 }
 
+// odhlasi klienta z lobby, uzavre jeho soket a odstrani jeho kontext ze serveru
 void TCPServer::removeClient(int cid) {
     const auto it = connectedClients.find(cid);
     if (it == connectedClients.end()) return;
@@ -185,6 +190,7 @@ void TCPServer::removeClient(int cid) {
     connectedClients.erase(it);
 }
 
+// zastavi beh serveru, odpoji vsechny klienty a uzavre otevrene deskriptory
 void TCPServer::stopSrv() {
     isRunning = false;
     for (const auto& [cid, client] : connectedClients) {

@@ -1,7 +1,3 @@
-//
-// Tomas Elexa
-//
-
 #ifndef PROTOCOL_H
 #define PROTOCOL_H
 
@@ -11,20 +7,18 @@
 #include <string_view>
 
 namespace Protocol {
-    // kazda zprava (v obou smerech) zacina timto retezcem, napr. "LODE CMD LOGIN Alice\r\n"
     // radek bez magic = cizi data -> odesilatel je okamzite odpojen
     constexpr std::string_view MAGIC = "LODE";
-    constexpr std::string_view DLM = "\r\n"; // server posila \r\n, od klienta staci i samotne \n
+    constexpr std::string_view DLM = "\r\n";
     constexpr size_t MAX_MSG_LEN = 2048; // delsi neukoncena zprava = nesmysl -> odpojeni
 
-    constexpr int CLIENT_TIMEOUT_SEC = 10; // tak dlouho bez dat (klient pinguje kazde 3 s) = spojeni je mrtve
+    constexpr int CLIENT_TIMEOUT_SEC = 10; // tak dlouho bez dat (clinet ping 3 s) = spojeni je mrtve
     constexpr int RECONNECT_TIMEOUT_SEC = 60; // tak dlouho hra ceka na navrat odpojeneho hrace
 
     constexpr int BOARD_SIZE = 10;
     constexpr int FLEET_SIZE = 9; // lode 4, 3, 3, 2, 2, 2, 2, 1, 1
-    constexpr std::array<int, 5> SHIPS_OF_LENGTH = {0, 2, 4, 2, 1}; // index = delka lode -> pocet lodi
+    constexpr std::array SHIPS_OF_LENGTH = {0, 2, 4, 2, 1}; // index = delka lode -> pocet lodi
 
-    // zpravy odesilane serverem (magic se pridava az pri odeslani)
     namespace SToC {
         constexpr std::string_view ACK_CONNECTION   = "CMD ACK CONNECTION\r\n";
         constexpr std::string_view REJECT_FULL      = "CMD REJECT FULL\r\n";
@@ -74,8 +68,7 @@ namespace Protocol {
         constexpr std::string_view PLACE_SHIPS  = "PLACE_SHIPS";
         constexpr std::string_view FIRE         = "FIRE";
     }
-
-    // prevod na cislo, cely retezec musi byt cislo
+    
     inline bool parseInt(std::string_view text, int& out) {
         const auto [ptr, ec] = std::from_chars(text.data(), text.data() + text.size(), out);
         return ec == std::errc() && ptr == text.data() + text.size();

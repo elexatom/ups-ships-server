@@ -1,7 +1,3 @@
-//
-// Created by elexa on 10/13/2026.
-//
-
 #ifndef CLIENT_CONTEXT_H
 #define CLIENT_CONTEXT_H
 
@@ -12,10 +8,10 @@
 #include "Protocol.h"
 
 enum class SessionState {
-    CONNECTED, // ceka na prikaz LOGIN
-    IN_LOBBY, // je prihlaseny, vybira roomku
-    WAITING_IN_ROOM, // zalozil mistnost, ceka na druheho hrace
-    IN_GAME // probiha hra, kontext vlastni herni vlakno
+    CONNECTED,          // ceka na prikaz LOGIN
+    IN_LOBBY,           // je prihlaseny, vybira roomku
+    WAITING_IN_ROOM,    // zalozil mistnost, ceka na druheho hrace
+    IN_GAME             // probiha hra, kontext vlastni herni vlakno
 };
 
 class ClientContext {

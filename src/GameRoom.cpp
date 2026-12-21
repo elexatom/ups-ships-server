@@ -1,7 +1,3 @@
-//
-// Created by elexa on 10/19/2026.
-//
-
 #include "GameRoom.h"
 
 #include <iostream>
@@ -13,9 +9,16 @@
 
 using Clock = std::chrono::steady_clock;
 
-GameRoom::GameRoom(int id, ClientContext* host, ClientContext* guest, DropCallback onDrop, EndCallback onEnd)
-    : roomId(id), hostNick(host->nickname), guestNick(guest->nickname),
-      onDrop(std::move(onDrop)), onEnd(std::move(onEnd)) {
+// inicializuje herni mistnost, nastavi hrace, callbacky a vycisti hraci pole
+GameRoom::GameRoom(
+    int id,
+    ClientContext* host,
+    ClientContext* guest,
+    DropCallback onDrop,
+    EndCallback onEnd
+) : roomId(id), hostNick(host->nickname), guestNick(guest->nickname),
+    onDrop(std::move(onDrop)),
+    onEnd(std::move(onEnd)) {
     players[0].client = host;
     players[1].client = guest;
     for (Player& p : players) {
@@ -23,6 +26,7 @@ GameRoom::GameRoom(int id, ClientContext* host, ClientContext* guest, DropCallba
     }
 }
 
+// spusti samostatne vlakno s herni smyckou
 void GameRoom::start() {
     worker = std::jthread([this](const std::stop_token& stop) {
         this->gameLoop(stop);
@@ -31,10 +35,12 @@ void GameRoom::start() {
 
 // ---- volano z hlavniho vlakna ----
 
+// overi, zda hrac s danou prezdivkou patri do teto herni mistnosti
 bool GameRoom::hasPlayer(const std::string& nick) const {
     return nick == hostNick || nick == guestNick;
 }
 
+// predregistruje nove pripojeneho klienta pro reconnect (volano z hlavniho vlakna)
 bool GameRoom::tryReconnect(ClientContext* newClient) {
     std::lock_guard lock(reconMutex);
     if (closed || reconClient != nullptr || waitingNick != newClient->nickname) return false;
@@ -46,6 +52,7 @@ bool GameRoom::tryReconnect(ClientContext* newClient) {
 
 // ---- herni vlakno ----
 
+// hlavni herni smycka: spravuje epoll, cte data od hracu, resi reconnect a timeouty
 void GameRoom::gameLoop(const std::stop_token& stop) {
     epollFd = epoll_create1(0);
     if (epollFd < 0) {
@@ -58,7 +65,7 @@ void GameRoom::gameLoop(const std::stop_token& stop) {
     for (Player& p : players) watch(p.client);
     for (int i = 0; i < 2; i++) {
         players[i].client->sendReply(std::string(Protocol::SToC::EVT_GAME_START) + " " +
-                                     players[1 - i].client->nickname + std::string(Protocol::DLM));
+            players[1 - i].client->nickname + std::string(Protocol::DLM));
     }
     std::cout << "[R#" << roomId << "] started: " << hostNick << " vs " << guestNick << std::endl;
 
@@ -78,6 +85,7 @@ void GameRoom::gameLoop(const std::stop_token& stop) {
     finish();
 }
 
+// zaregistruje soket hrace do epoll instance mistnosti a aktualizuje cas aktivity
 void GameRoom::watch(ClientContext* client) {
     epoll_event ev{};
     ev.events = EPOLLIN | EPOLLET | EPOLLRDHUP;
@@ -86,6 +94,7 @@ void GameRoom::watch(ClientContext* client) {
     client->lastActivity = Clock::now();
 }
 
+// precte prichozi data ze soketu hrace do jeho bufferu a spusti jejich zpracovani
 void GameRoom::readFrom(int idx) {
     ClientContext& client = *players[idx].client;
     std::array<char, 1024> buffer{};
@@ -165,12 +174,12 @@ bool GameRoom::executeCmd(int idx, const std::vector<std::string_view>& tokens) 
     }
 
     // znamy prikaz se spatnym poctem parametru, nebo prikaz, ktery do hry nepatri
-    const bool known = op == Protocol::OpCode::PING || op == Protocol::OpCode::PLACE_SHIPS ||
-                       op == Protocol::OpCode::FIRE;
+    const bool known = op == Protocol::OpCode::PING || op == Protocol::OpCode::PLACE_SHIPS || op == Protocol::OpCode::FIRE;
     client.sendReply(known ? Protocol::SToC::ERR_SYNTAX : Protocol::SToC::ERR_BAD_STATE);
     return false;
 }
 
+// zpracuje a overi rozmisteni lodi hrace v pripravne fazi hry
 bool GameRoom::placeShips(int idx, std::string_view shipData) {
     Player& player = players[idx];
     if (!parseFleet(shipData, player)) {
@@ -189,7 +198,7 @@ bool GameRoom::placeShips(int idx, std::string_view shipData) {
     return true;
 }
 
-// Naparsuje a zkontroluje flotilu "x,y,delka,H|V;...". Do out zapise jen pri uspechu.
+// naparsuje a zkontroluje flotilu "x,y,delka,H|V;..."
 bool GameRoom::parseFleet(std::string_view shipData, Player& out) {
     const auto ships = ProtocolHandler::split(shipData, ';');
     if (ships.size() != Protocol::FLEET_SIZE) return false;
@@ -204,7 +213,8 @@ bool GameRoom::parseFleet(std::string_view shipData, Player& out) {
         const auto parts = ProtocolHandler::split(ships[id], ',');
         int x = 0, y = 0, len = 0;
         if (parts.size() != 4 || !Protocol::parseInt(parts[0], x) || !Protocol::parseInt(parts[1], y) ||
-            !Protocol::parseInt(parts[2], len)) return false;
+            !Protocol::parseInt(parts[2], len))
+            return false;
         if (parts[3] != "H" && parts[3] != "V") return false;
         if (len < 1 || len >= static_cast<int>(missing.size()) || missing[len] == 0) return false; // lod navic
         missing[len]--;
@@ -228,6 +238,7 @@ bool GameRoom::parseFleet(std::string_view shipData, Player& out) {
     return true;
 }
 
+// zpracuje vystrel hrace, vyhodnoti zasah/minuti/potopeni a overi vitezstvi
 bool GameRoom::fire(int idx, std::string_view xPos, std::string_view yPos) {
     ClientContext& shooter = *players[idx].client;
     Player& target = players[1 - idx];
@@ -268,8 +279,7 @@ bool GameRoom::fire(int idx, std::string_view xPos, std::string_view yPos) {
     target.client->sendReply(std::string(Protocol::SToC::EVT_OPP_FIRED) + " " + pos);
 
     if (target.cellsLeft == 0) {
-        const std::string winMsg = std::string(Protocol::SToC::EVT_GAME_OVER) + " " + shooter.nickname +
-                                   std::string(Protocol::DLM);
+        const std::string winMsg = std::string(Protocol::SToC::EVT_GAME_OVER) + " " + shooter.nickname + std::string(Protocol::DLM);
         for (Player& p : players) p.client->sendReply(winMsg);
         std::cout << "[R#" << roomId << "] " << shooter.nickname << " won" << std::endl;
         phase = RoomPhase::FINISHED;
@@ -280,12 +290,14 @@ bool GameRoom::fire(int idx, std::string_view xPos, std::string_view yPos) {
     return true;
 }
 
+// odesle obema hracum informaci o tom, kdo je prave na tahu
 void GameRoom::sendTurn() {
     const std::string msg = std::string(Protocol::SToC::EVT_TURN) + " " + players[onTurn].client->nickname +
-                            std::string(Protocol::DLM);
+        std::string(Protocol::DLM);
     for (Player& p : players) p.client->sendReply(msg);
 }
 
+// sestavi synchronizacni zpravu herniho stavu pro vraciciho se hrace
 // EVT SYNC_STATE <SETUP|BATTLE> <souper> <na tahu, v SETUP "-"> <moje pole> <pole soupere bez jeho lodi>
 std::string GameRoom::syncState(int idx) const {
     const Player& me = players[idx];
@@ -308,15 +320,16 @@ std::string GameRoom::syncState(int idx) const {
 
 // ---- vypadky ----
 
+// uzavre soket hrace a odebere jej z epoll instance
 void GameRoom::closeConnection(int idx) {
     ClientContext& client = *players[idx].client;
-    epoll_event ev{}; // WSL potrebuje nenulovy ukazatel i pro DEL
+    epoll_event ev{};
     epoll_ctl(epollFd, EPOLL_CTL_DEL, client.fd, &ev);
     close(client.fd);
     client.fd = -1;
 }
 
-// spojeni s hracem ztraceno (odpojeni, chyba cteni, dlouhe ticho) -> pauza a cekani na navrat
+// spojeni s hracem ztraceno -> pauza a cekani na navrat
 void GameRoom::playerLost(int idx) {
     closeConnection(idx);
 
@@ -337,7 +350,7 @@ void GameRoom::playerLost(int idx) {
         Protocol::RECONNECT_TIMEOUT_SEC << " s)" << std::endl;
 }
 
-// prilis mnoho nevalidnich zprav nebo cizi data -> hrac je vyhozen a hra zrusena
+// prilis mnoho nevalidnich zprav nebo cizi data
 void GameRoom::kick(int idx) {
     std::cerr << "[R#" << roomId << "] " << players[idx].client->nickname << " kicked, game aborted" << std::endl;
     closeConnection(idx);
@@ -345,6 +358,7 @@ void GameRoom::kick(int idx) {
     phase = RoomPhase::FINISHED;
 }
 
+// prevezme nove pripojeneho klienta, obnovi stav hry a informuje soupere
 void GameRoom::acceptReconnect() {
     ClientContext* newClient = nullptr;
     {
@@ -367,6 +381,7 @@ void GameRoom::acceptReconnect() {
     std::cout << "[R#" << roomId << "] " << newClient->nickname << " reconnected" << std::endl;
 }
 
+// kontroluje vyprseni casu na reconnect i neaktivitu pripojenych hracu
 void GameRoom::checkTimeouts() {
     const auto now = Clock::now();
 
@@ -402,9 +417,8 @@ void GameRoom::finish() {
     std::vector<int> back;
     std::vector<int> dead;
     if (pending != nullptr) {
-        // hrac se vracel do hry, ktera mezitim skoncila -> jeho LOGIN dokoncime jako bezne prihlaseni
-        pending->sendReply(std::string(Protocol::SToC::ACK_LOGIN) + " " + pending->nickname +
-                           std::string(Protocol::DLM));
+        // hrac se vracel do hry, ktera mezitim skoncila a jeho LOGIN dokoncime jako bezne prihlaseni
+        pending->sendReply(std::string(Protocol::SToC::ACK_LOGIN) + " " + pending->nickname + std::string(Protocol::DLM));
         back.push_back(pending->id);
     }
     for (Player& p : players) {
@@ -419,16 +433,17 @@ void GameRoom::finish() {
 
     if (epollFd != -1) close(epollFd);
     std::cout << "[R#" << roomId << "] closed" << std::endl;
-    onEnd(roomId, back, dead); // posledni krok vlakna, pak uz hra na kontexty nesahne
+    onEnd(roomId, back, dead); // posledni krok vlakna
 }
 
 // ---- pomocne funkce ----
 
+// overi, zda zadane souradnice lezi uvnitr herni desky
 bool GameRoom::inBounds(int x, int y) {
     return x >= 0 && x < Protocol::BOARD_SIZE && y >= 0 && y < Protocol::BOARD_SIZE;
 }
 
-// je pole (x, y) obsazene, nebo sousedi (i rohem) s jinou lodi nez ship?
+// je pole (x, y) obsazene, nebo sousedi (i rohem) s jinou lodi nez ship
 bool GameRoom::touchesOtherShip(const Board& board, int x, int y, char ship) {
     for (int ny = y - 1; ny <= y + 1; ny++) {
         for (int nx = x - 1; nx <= x + 1; nx++) {
@@ -438,7 +453,7 @@ bool GameRoom::touchesOtherShip(const Board& board, int x, int y, char ship) {
     return false;
 }
 
-// po potopeni oznaci okoli lode jako "vedle", lod tam byt nemuze
+// po potopeni oznaci okoli lode jako vedle, lod tam byt nemuze
 void GameRoom::markAroundSunk(Board& board, int x, int y) {
     const int dirs[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
     for (const auto& dir : dirs) {

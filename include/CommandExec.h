@@ -1,7 +1,3 @@
-//
-// Created by elexa on 10/19/2026.
-//
-
 #ifndef COMMAND_EXEC_H
 #define COMMAND_EXEC_H
 

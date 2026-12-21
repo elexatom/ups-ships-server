@@ -1,18 +1,11 @@
-//
-// Tomas Elexa
-//
-
 #ifndef TCP_SERVER_H
 #define TCP_SERVER_H
 
 #include "ServerConfig.h"
 #include "ClientContext.h"
-#include "Protocol.h"
+#include "LobbyManager.h"
 
 #include <unordered_map>
-#include <sys/epoll.h>
-
-#include "LobbyManager.h"
 
 class TCPServer {
 private:
