@@ -31,6 +31,7 @@ private:
     void acceptConnection();
     void processClientData(int clientFd);
     void removeClient(int cid);
+    void removeIdleClients();
 
 public:
     TCPServer(const ServerConfig& specs);

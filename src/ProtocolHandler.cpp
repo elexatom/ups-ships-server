@@ -10,59 +10,61 @@
 bool ProtocolHandler::consumeData(LobbyManager& lm, ClientContext& client, const std::string_view rawData) {
     client.rxBuffer.append(rawData);
 
-    // ochrana proti nahodnym datum
-    if (client.rxBuffer.size() > MAX_BUFFER_LIMIT) {
-        std::cerr << "[WARN] " << client.tag() << " buffer overflow" << std::endl;
-        return false;
-    }
+    std::string line;
+    while (nextLine(client.rxBuffer, line)) {
+        auto tokens = split(line, ' ');
+        if (tokens.empty()) continue; // prazdny radek
 
-    size_t pos = 0;
-    // hledani vsech kompletnich zprav zakoncenych \r\n
-    while ((pos = client.rxBuffer.find("\r\n")) != std::string_view::npos) {
-        const std::string_view fullMessage(client.rxBuffer.data(), pos);
-
-        auto tokens = tokenize(fullMessage);
+        if (!stripMagic(tokens)) {
+            std::cerr << "[WARN] " << client.tag() << " sent data without magic, disconnecting" << std::endl;
+            return false;
+        }
 
         bool disconnReq = false;
-
-        if (!tokens.empty()) {
-            bool isValid = false;
-            isValid = CommandExec::dispatch(client, lm, tokens, disconnReq);
-
-            if (!isValid) {
-                client.strikeCount++;
-                std::cerr << "[WARN] " << client.tag() << " invalid \"" << fullMessage << "\" (strike " <<
-                    client.strikeCount << "/" << client.maxStrikes << ")" << std::endl;
-
-                if (client.strikeCount >= client.maxStrikes) {
-                    client.rxBuffer.erase(0, pos + 2);
-                    return false; // prekrocil limit chyb -> odpojit
-                }
-            }
-        }
-
-        client.rxBuffer.erase(0, pos + 2); // \n\r
-
-        if (disconnReq) return false; // CMD LOGOUT, odpojit
+        if (!CommandExec::dispatch(client, lm, tokens, disconnReq) && !addStrike(client, line)) return false;
+        if (disconnReq) return false; // CMD LOGOUT
+        if (client.state == SessionState::IN_GAME) return true; // dalsi zpravy uz cte herni vlakno
     }
 
-    return true; // klient prezil
+    // ochrana proti nahodnym datum bez konce radku
+    if (client.rxBuffer.size() > Protocol::MAX_MSG_LEN) {
+        std::cerr << "[WARN] " << client.tag() << " message too long, disconnecting" << std::endl;
+        return false;
+    }
+    return true;
 }
 
-std::vector<std::string_view> ProtocolHandler::tokenize(std::string_view mesg) {
-    std::vector<std::string_view> tokens;
+bool ProtocolHandler::nextLine(std::string& buffer, std::string& line) {
+    const size_t end = buffer.find('\n');
+    if (end == std::string::npos) return false;
+
+    line.assign(buffer, 0, end);
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    buffer.erase(0, end + 1);
+    return true;
+}
+
+std::vector<std::string_view> ProtocolHandler::split(std::string_view text, char dlm) {
+    std::vector<std::string_view> parts;
     size_t start = 0;
-    size_t end = mesg.find(' ');
-
-    while (end != std::string_view::npos) {
-        if (end != start) {
-            tokens.push_back(mesg.substr(start, end - start));
-        }
+    while (start < text.size()) {
+        size_t end = text.find(dlm, start);
+        if (end == std::string_view::npos) end = text.size();
+        if (end > start) parts.push_back(text.substr(start, end - start));
         start = end + 1;
-        end = mesg.find(' ', start);
     }
+    return parts;
+}
 
-    if (start < mesg.length()) tokens.push_back(mesg.substr(start));
+bool ProtocolHandler::stripMagic(std::vector<std::string_view>& tokens) {
+    if (tokens.empty() || tokens[0] != Protocol::MAGIC) return false;
+    tokens.erase(tokens.begin());
+    return true;
+}
 
-    return tokens;
+bool ProtocolHandler::addStrike(ClientContext& client, std::string_view line) {
+    client.strikeCount++;
+    std::cerr << "[WARN] " << client.tag() << " invalid \"" << line << "\" (strike " <<
+        client.strikeCount << "/" << client.maxStrikes << ")" << std::endl;
+    return client.strikeCount < client.maxStrikes;
 }

@@ -5,7 +5,7 @@ set(CMAKE_CXX_STANDARD 20)
 
 include_directories(include)
 
-add_executable(ups_ships_server src/main.cpp
+add_executable(ups_ships_server src/Main.cpp
         include/ServerConfig.h
         include/TCPServer.h
         src/TCPServer.cpp
@@ -19,3 +19,7 @@ add_executable(ups_ships_server src/main.cpp
         src/CommandExec.cpp
         src/GameRoom.cpp
         include/GameRoom.h)
+
+# herni mistnosti bezi ve vlastnich vlaknech
+find_package(Threads REQUIRED)
+target_link_libraries(ups_ships_server Threads::Threads)

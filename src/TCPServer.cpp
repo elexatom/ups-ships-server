@@ -42,7 +42,9 @@ void TCPServer::startListening() {
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_port = htons(serverSpecs.port);
-    inet_pton(AF_INET, serverSpecs.ipAddress.c_str(), &addr.sin_addr);
+    if (inet_pton(AF_INET, serverSpecs.ipAddress.c_str(), &addr.sin_addr) != 1) {
+        throw std::runtime_error("invalid IP address " + serverSpecs.ipAddress);
+    }
 
     if (bind(mainFd, (struct sockaddr*)&addr, sizeof(addr)) < 0) throw std::runtime_error("main socket bind fail");
     if (listen(mainFd, serverSpecs.maxPlayers)) throw std::runtime_error("listen fail");
@@ -71,14 +73,13 @@ void TCPServer::startSrv() {
     std::array<epoll_event, MAX_EPOLL_EVENTS> trigEvents{};
 
     while (isRunning) {
-        const int eventCnt = epoll_wait(epollQueueFd, trigEvents.data(), MAX_EPOLL_EVENTS, -1);
+        // timeout 1 s, aby se pravidelne kontrolovaly herni udalosti a necinni klienti
+        const int eventCnt = epoll_wait(epollQueueFd, trigEvents.data(), MAX_EPOLL_EVENTS, 1000);
 
         if (eventCnt < 0 && errno != EINTR) {
             std::cerr << "[ERR] epoll_wait failed" << std::endl;
             continue;
         }
-
-        for (int cid : lm.takeDroppedClients()) removeClient(cid); // klienti uvolneni z GameRoom
 
         for (int i = 0; i < eventCnt; i++) {
             int activeFd = trigEvents[i].data.fd;
@@ -86,6 +87,26 @@ void TCPServer::startSrv() {
             if (activeFd == mainFd) acceptConnection();
             else processClientData(activeFd);
         }
+
+        for (int cid : lm.processGameEvents()) removeClient(cid); // klienti uvolneni z her
+        removeIdleClients();
+    }
+}
+
+// klient mimo hru, od ktereho dlouho nic neprislo (ani PING), je mrtvy nebo to neni nas klient
+void TCPServer::removeIdleClients() {
+    const auto now = std::chrono::steady_clock::now();
+    std::vector<int> idle;
+    for (const auto& [cid, client] : connectedClients) {
+        // kontexty ve hre hlida herni vlakno
+        if (client.state != SessionState::IN_GAME &&
+            now - client.lastActivity > std::chrono::seconds(Protocol::CLIENT_TIMEOUT_SEC)) {
+            idle.push_back(cid);
+        }
+    }
+    for (int cid : idle) {
+        std::cout << "[CONN] " << connectedClients.at(cid).tag() << " timed out" << std::endl;
+        removeClient(cid);
     }
 }
 
@@ -104,11 +125,8 @@ void TCPServer::acceptConnection() {
         }
 
         if (connectedClients.size() >= static_cast<size_t>(serverSpecs.maxPlayers)) {
-            send(newPeerFd,
-                 Protocol::SToC::REJECT_FULL.data(),
-                 Protocol::SToC::REJECT_FULL.size(),
-                 0
-            );
+            const std::string reject = Protocol::withMagic(Protocol::SToC::REJECT_FULL);
+            send(newPeerFd, reject.data(), reject.size(), MSG_NOSIGNAL);
             close(newPeerFd);
             std::cout << "[CONN] rejected " << inet_ntoa(clientAddr.sin_addr) << " (server full)" << std::endl;
             continue;
@@ -122,18 +140,13 @@ void TCPServer::acceptConnection() {
         epoll_ctl(epollQueueFd, EPOLL_CTL_ADD, newPeerFd, &event);
 
         int cid = nextId++;
-        connectedClients.emplace(
+        const auto entry = connectedClients.emplace(
             cid, ClientContext(newPeerFd, inet_ntoa(clientAddr.sin_addr), serverSpecs.maxStrikes, cid)
-        );
+        ).first;
         fdToCId[newPeerFd] = cid;
 
         std::cout << "[CONN] #" << cid << " connected from " << inet_ntoa(clientAddr.sin_addr) << std::endl;
-
-        send(newPeerFd,
-             Protocol::SToC::ACK_CONNECTION.data(),
-             Protocol::SToC::ACK_CONNECTION.size(),
-             0
-        );
+        entry->second.sendReply(Protocol::SToC::ACK_CONNECTION);
     }
 }
 
@@ -149,9 +162,11 @@ void TCPServer::processClientData(int clientFd) {
         ssize_t bytesRead = read(clientFd, buffer.data(), buffer.size());
 
         if (bytesRead == -1 && (errno == EAGAIN || errno == EWOULDBLOCK)) return; // vse precteno
+        if (bytesRead < 0 && errno == EINTR) continue;
         if (bytesRead <= 0) break; // chyba cteni nebo odpojeni
 
-        // buffer overflow, strikes nebo cmd logout -> disconnect
+        client.lastActivity = std::chrono::steady_clock::now();
+        // cizi data, buffer overflow, strikes nebo cmd logout -> disconnect
         if (!ProtocolHandler::consumeData(lm, client, std::string_view(buffer.data(), bytesRead))) break;
         if (client.state == SessionState::IN_GAME) return; // fd prevzal GameRoom
     }

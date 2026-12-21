@@ -5,8 +5,6 @@
 #include "CommandExec.h"
 #include "Protocol.h"
 
-#include <charconv>
-
 bool CommandExec::dispatch(ClientContext& client, LobbyManager& lm, const std::vector<std::string_view>& tokens,
                            bool& disconn) {
     disconn = false;
@@ -26,11 +24,9 @@ bool CommandExec::dispatch(ClientContext& client, LobbyManager& lm, const std::v
 
     switch (client.state) {
         case SessionState::CONNECTED: {
+            // LOGIN slouzi i pro navrat do rozehrane hry (po vypadku nebo padu klienta)
             if (op == Protocol::OpCode::LOGIN && tokens.size() == 3) {
                 return lm.loginClient(client, tokens[2]);
-            }
-            if (op == Protocol::OpCode::RECONNECT && tokens.size() == 3) {
-                return lm.reconnectClient(client, tokens[2]);
             }
             client.sendReply(Protocol::SToC::ERR_BAD_STATE);
             return false;
@@ -46,8 +42,7 @@ bool CommandExec::dispatch(ClientContext& client, LobbyManager& lm, const std::v
             }
             if (op == Protocol::OpCode::JOIN_ROOM && tokens.size() == 3) {
                 int roomId = -1;
-                auto [ptr, ec] = std::from_chars(tokens[2].data(), tokens[2].data() + tokens[2].size(), roomId);
-                if (ec != std::errc() || roomId <= 0) {
+                if (!Protocol::parseInt(tokens[2], roomId) || roomId <= 0) {
                     client.sendReply(Protocol::SToC::ERR_SYNTAX);
                     return false; // nesmysl misto roomId
                 }
@@ -70,7 +65,7 @@ bool CommandExec::dispatch(ClientContext& client, LobbyManager& lm, const std::v
             return false;
 
         case SessionState::IN_GAME: {
-            return true;
+            return true; // sem se nedostane, zpravy hracu ve hre cte herni vlakno
         }
     }
 

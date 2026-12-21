@@ -5,23 +5,31 @@
 #ifndef PROTOCOL_HANDLER_H
 #define PROTOCOL_HANDLER_H
 
-#include "ClientContext.h"
+#include <string>
 #include <string_view>
 #include <vector>
 
+#include "ClientContext.h"
 #include "LobbyManager.h"
 
+// Spolecne zpracovani prichozich zprav (lobby i herni vlakna).
 class ProtocolHandler {
-private:
-    static constexpr size_t MAX_BUFFER_LIMIT = 2048;
-
-    // tokenizer parametru
-    static std::vector<std::string_view> tokenize(std::string_view mesg);
-
 public:
     // hlavni entrypoint volany TCPServerem::processClientData
-    // vraci True, if je klient OK else false kvuli poruseni protokolu
+    // vraci false, kdyz ma byt klient odpojen (cizi data, prilis chyb, LOGOUT)
     static bool consumeData(LobbyManager& lm, ClientContext& client, std::string_view rawData);
+
+    // vyjme z bufferu prvni kompletni radek (bez \n a pripadneho \r), false = zadny kompletni radek
+    static bool nextLine(std::string& buffer, std::string& line);
+
+    // rozdeli text podle oddelovace, prazdne casti vynecha
+    static std::vector<std::string_view> split(std::string_view text, char dlm);
+
+    // overi a odstrani magic z prvniho tokenu, false = zprava neni nase (cizi data)
+    static bool stripMagic(std::vector<std::string_view>& tokens);
+
+    // zapocita nevalidni zpravu, false = prekrocen limit chyb -> odpojit
+    static bool addStrike(ClientContext& client, std::string_view line);
 };
 
 #endif

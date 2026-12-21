@@ -4,27 +4,22 @@
 
 #include "GameRoom.h"
 
-#include <charconv>
 #include <iostream>
+#include <utility>
 #include <sys/epoll.h>
+#include <unistd.h>
 
-#include "Protocol.h"
+#include "ProtocolHandler.h"
 
-GameRoom::GameRoom(int id, int lobbyEpollFD, ClientContext* p1, ClientContext* p2,
-                   std::function<void(int)> onDrop, std::function<void(int, int, int)> onEnd)
-    : roomId(id), lobbyEpollFD(lobbyEpollFD), host(p1), guest(p2),
-      phase(RoomPhase::GAME_SETUP), actualPlayer(p1),
-      clientDropCallback(std::move(onDrop)), gameEndCallback(std::move(onEnd)) {
-    for (int y = 0; y < 10; y++) {
-        hostBoard[y].fill('=');
-        guestBoard[y].fill('=');
-    }
-}
+using Clock = std::chrono::steady_clock;
 
-GameRoom::~GameRoom() {
-    if (worker.joinable()) {
-        worker.request_stop();
-        worker.join();
+GameRoom::GameRoom(int id, ClientContext* host, ClientContext* guest, DropCallback onDrop, EndCallback onEnd)
+    : roomId(id), hostNick(host->nickname), guestNick(guest->nickname),
+      onDrop(std::move(onDrop)), onEnd(std::move(onEnd)) {
+    players[0].client = host;
+    players[1].client = guest;
+    for (Player& p : players) {
+        for (auto& row : p.board) row.fill('=');
     }
 }
 
@@ -34,436 +29,426 @@ void GameRoom::start() {
     });
 }
 
-void GameRoom::gameLoop(std::stop_token stop) {
-    int roomEpollFD = epoll_create1(0);
-    if (roomEpollFD < 0) {
+// ---- volano z hlavniho vlakna ----
+
+bool GameRoom::hasPlayer(const std::string& nick) const {
+    return nick == hostNick || nick == guestNick;
+}
+
+bool GameRoom::tryReconnect(ClientContext* newClient) {
+    std::lock_guard lock(reconMutex);
+    if (closed || reconClient != nullptr || waitingNick != newClient->nickname) return false;
+
+    reconClient = newClient; // herni vlakno ho prevezme v acceptReconnect
+    waitingNick.clear();
+    return true;
+}
+
+// ---- herni vlakno ----
+
+void GameRoom::gameLoop(const std::stop_token& stop) {
+    epollFd = epoll_create1(0);
+    if (epollFd < 0) {
         std::cerr << "[R#" << roomId << "] epoll_create failed" << std::endl;
+        for (Player& p : players) p.client->sendReply(Protocol::SToC::EVT_GAME_ABORT);
+        finish();
         return;
     }
 
-    epoll_event ev{};
-    ev.events = EPOLLIN | EPOLLET | EPOLLRDHUP;
-
-    ev.data.fd = host->fd;
-    epoll_ctl(roomEpollFD, EPOLL_CTL_ADD, host->fd, &ev);
-
-    ev.data.fd = guest->fd;
-    epoll_ctl(roomEpollFD, EPOLL_CTL_ADD, guest->fd, &ev);
-
-    host->sendReply(std::string(Protocol::SToC::EVT_GAME_START) + " " + guest->nickname + std::string(Protocol::DLM));
-    guest->sendReply(std::string(Protocol::SToC::EVT_GAME_START) + " " + host->nickname + std::string(Protocol::DLM));
-    std::cout << "[R#" << roomId << "] started: " << host->nickname << " vs " << guest->nickname << std::endl;
+    for (Player& p : players) watch(p.client);
+    for (int i = 0; i < 2; i++) {
+        players[i].client->sendReply(std::string(Protocol::SToC::EVT_GAME_START) + " " +
+                                     players[1 - i].client->nickname + std::string(Protocol::DLM));
+    }
+    std::cout << "[R#" << roomId << "] started: " << hostNick << " vs " << guestNick << std::endl;
 
     std::array<epoll_event, 4> events{};
-    std::array<char, 1024> buffer{};
-    int deadCid1 = -1, deadCid2 = -1;
-
     while (!stop.stop_requested() && phase != RoomPhase::FINISHED) {
-        int evCount = epoll_wait(roomEpollFD, events.data(), events.size(), 1000); // 1s
+        const int evCount = epoll_wait(epollFd, events.data(), events.size(), 1000); // max 1 s kvuli timeoutum
 
-        ClientContext* newClient = reconPlayer.exchange(nullptr); // kontrola reconnectu
-        if (newClient != nullptr) {
-            // fd handoff
-            const int oldCid = disconPlayer->id;
-            if (host == disconPlayer) host = newClient;
-            else guest = newClient;
-            if (actualPlayer == disconPlayer) actualPlayer = newClient;
-
-            disconPlayer = nullptr;
-            disconCounter = 0;
-            if (clientDropCallback) clientDropCallback(oldCid); // stary kontext uz nikdo nepouziva
-
-            ev.data.fd = newClient->fd;
-            epoll_ctl(roomEpollFD, EPOLL_CTL_ADD, newClient->fd, &ev);
-
-            newClient->sendReply(Protocol::SToC::ACK_RECONNECT);
-            newClient->sendReply(syncState(newClient)); // obnova stavu
-
-            ClientContext* opp = (newClient == host) ? guest : host;
-            opp->sendReply(Protocol::SToC::EVT_OPP_RECON); // oznameni protihraci
-
-            phase = (hostReady && guestReady) ? RoomPhase::BATTLE : RoomPhase::GAME_SETUP;
-            if (phase == RoomPhase::BATTLE) {
-                std::string turnMsg = std::string(Protocol::SToC::EVT_TURN) + " " + actualPlayer->nickname +
-                    std::string(Protocol::DLM);
-                host->sendReply(turnMsg);
-                guest->sendReply(turnMsg);
-            }
-            std::cout << "[R#" << roomId << "] " << newClient->nickname << " reconnected" << std::endl;
+        for (int i = 0; i < evCount && phase != RoomPhase::FINISHED; i++) {
+            const int fd = events[i].data.fd;
+            if (players[0].client->fd == fd) readFrom(0);
+            else if (players[1].client->fd == fd) readFrom(1);
         }
-
-        // kontrola timeout - 60s
-        if (phase == RoomPhase::PAUSED_DISCONNECT) {
-            disconCounter++;
-            if (disconCounter > 60) {
-                std::cout << "[R#" << roomId << "] " << disconPlayer->nickname << " timed out, game aborted" <<
-                    std::endl;
-                ClientContext* opp = (disconPlayer == host) ? guest : host;
-                opp->sendReply(Protocol::SToC::EVT_GAME_ABORT);
-                phase = RoomPhase::FINISHED;
-                if (disconPlayer == host) deadCid1 = host->id;
-                else deadCid2 = guest->id;
-            }
-        }
-
-        // zpracovani prichozich dat
-        for (int i = 0; i < evCount; i++) {
-            int activeFd = events[i].data.fd;
-            ClientContext* activePlr = (activeFd == host->fd) ? host : guest;
-            ClientContext* opp = (activeFd == host->fd) ? guest : host;
-
-            while (true) {
-                ssize_t n = read(activeFd, buffer.data(), buffer.size());
-                if (n == -1) {
-                    if (errno == EAGAIN || errno == EWOULDBLOCK) break;
-                    n = 0; // chyba cteni
-                }
-
-                if (n == 0) {
-                    std::cout << "[R#" << roomId << "] " << activePlr->nickname << " disconnected, game paused" <<
-                        std::endl;
-                    opp->sendReply(Protocol::SToC::EVT_OPP_DISC);
-
-                    epoll_event dummy{}; // WSL buguje bez tohohle
-                    epoll_ctl(roomEpollFD, EPOLL_CTL_DEL, activeFd, &dummy);
-                    close(activeFd); // zavrit stary broken sokcet
-
-                    disconPlayer = activePlr;
-                    activePlr->fd = -1;
-                    phase = RoomPhase::PAUSED_DISCONNECT; // pozastaveni hry
-                    disconCounter = 0;
-                    break;
-                }
-
-                std::string_view raw(buffer.data(), n);
-                if (!processRoomMsg(*activePlr, raw)) {
-                    std::cerr << "[R#" << roomId << "] " << activePlr->nickname << " kicked, game aborted" << std::endl;
-                    opp->sendReply(Protocol::SToC::EVT_GAME_ABORT);
-                    epoll_event dummy{};
-                    epoll_ctl(roomEpollFD, EPOLL_CTL_DEL, activeFd, &dummy);
-                    close(activeFd);
-                    phase = RoomPhase::FINISHED;
-                    activePlr->fd = -1;
-                    if (activePlr == host) deadCid1 = host->id;
-                    else deadCid2 = guest->id;
-                    break;
-                }
-            }
-        }
+        if (phase != RoomPhase::FINISHED) acceptReconnect();
+        if (phase != RoomPhase::FINISHED) checkTimeouts();
     }
 
-    // navrat hracu do lobby
-    if (host->fd != -1) {
-        epoll_ctl(roomEpollFD, EPOLL_CTL_DEL, host->fd, nullptr);
-        returnPlrToL(host);
-    }
-
-    if (guest->fd != -1) {
-        epoll_ctl(roomEpollFD, EPOLL_CTL_DEL, guest->fd, nullptr);
-        returnPlrToL(guest);
-    }
-
-    close(roomEpollFD);
-    if (gameEndCallback) {
-        gameEndCallback(roomId, deadCid1, deadCid2);
-    }
+    finish();
 }
 
-void GameRoom::returnPlrToL(ClientContext* player) {
-    player->state = SessionState::IN_LOBBY;
-    player->currentRoomId = -1;
-
+void GameRoom::watch(ClientContext* client) {
     epoll_event ev{};
-    ev.data.fd = player->fd;
     ev.events = EPOLLIN | EPOLLET | EPOLLRDHUP;
-    epoll_ctl(lobbyEpollFD, EPOLL_CTL_ADD, player->fd, &ev);
+    ev.data.fd = client->fd;
+    epoll_ctl(epollFd, EPOLL_CTL_ADD, client->fd, &ev);
+    client->lastActivity = Clock::now();
 }
 
-bool GameRoom::processRoomMsg(ClientContext& sender, std::string_view raw) {
-    sender.rxBuffer.append(raw);
-    if (sender.rxBuffer.size() > 2048) return false; // buffer overflow
+void GameRoom::readFrom(int idx) {
+    ClientContext& client = *players[idx].client;
+    std::array<char, 1024> buffer{};
 
-    size_t pos = 0;
-    while ((pos = sender.rxBuffer.find(Protocol::DLM)) != std::string_view::npos) {
-        std::string_view msg(sender.rxBuffer.data(), pos);
-        auto tokens = splitTokens(msg, ' ');
-
-        if (!tokens.empty()) {
-            if (!executeGCmd(sender, tokens)) {
-                sender.strikeCount++;
-                std::cerr << "[R#" << roomId << "] " << sender.nickname << " invalid \"" << msg << "\" (strike " <<
-                    sender.strikeCount << "/" << sender.maxStrikes << ")" << std::endl;
-                if (sender.strikeCount >= sender.maxStrikes) {
-                    sender.rxBuffer.erase(0, pos + 2);
-                    return false;
-                }
-            }
+    while (phase != RoomPhase::FINISHED) {
+        const ssize_t n = read(client.fd, buffer.data(), buffer.size());
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return; // vse precteno
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) { // odpojeni nebo chyba cteni
+            std::cout << "[R#" << roomId << "] " << client.nickname << " disconnected" << std::endl;
+            playerLost(idx);
+            return;
         }
 
-        sender.rxBuffer.erase(0, pos + 2);
+        client.lastActivity = Clock::now();
+        client.rxBuffer.append(buffer.data(), n);
+        if (!processMessages(idx)) {
+            kick(idx);
+            return;
+        }
     }
-
-    return true;
 }
 
-bool GameRoom::executeGCmd(ClientContext& sender, const std::vector<std::string_view>& tokens) {
+// zpracuje kompletni zpravy v bufferu hrace, false = hrace vyhodit
+bool GameRoom::processMessages(int idx) {
+    ClientContext& client = *players[idx].client;
+    std::string line;
+
+    while (phase != RoomPhase::FINISHED && ProtocolHandler::nextLine(client.rxBuffer, line)) {
+        auto tokens = ProtocolHandler::split(line, ' ');
+        if (tokens.empty()) continue; // prazdny radek
+
+        if (!ProtocolHandler::stripMagic(tokens)) {
+            std::cerr << "[R#" << roomId << "] " << client.nickname << " sent data without magic" << std::endl;
+            return false;
+        }
+        if (!executeCmd(idx, tokens) && !ProtocolHandler::addStrike(client, line)) return false;
+    }
+    return client.rxBuffer.size() <= Protocol::MAX_MSG_LEN;
+}
+
+// vraci false pro nevalidni zpravu (zapocita se chyba)
+bool GameRoom::executeCmd(int idx, const std::vector<std::string_view>& tokens) {
+    ClientContext& client = *players[idx].client;
     if (tokens.size() < 2 || tokens[0] != Protocol::OpCode::PREFIX) {
-        sender.sendReply(Protocol::SToC::ERR_SYNTAX);
+        client.sendReply(Protocol::SToC::ERR_SYNTAX);
         return false;
     }
 
-    std::string_view op = tokens[1];
-    if (op == Protocol::OpCode::PING) {
-        if (tokens.size() != 2) {
-            sender.sendReply(Protocol::SToC::ERR_SYNTAX);
-            return false;
-        }
-        sender.sendReply(Protocol::SToC::ACK_PONG);
+    const std::string_view op = tokens[1];
+
+    if (op == Protocol::OpCode::PING && tokens.size() == 2) {
+        client.sendReply(Protocol::SToC::ACK_PONG);
         return true;
     }
 
-    if (phase == RoomPhase::GAME_SETUP) {
-        if (op == Protocol::OpCode::PLACE_SHIPS) {
-            if (tokens.size() != 3) {
-                sender.sendReply(Protocol::SToC::ERR_SYNTAX);
-                return false; // spatny pocet params
-            }
-            return handlePlacement(sender, tokens[2]);
+    if (op == Protocol::OpCode::PLACE_SHIPS && tokens.size() == 3) {
+        // rozmistovat lze i behem pauzy, souper k tomu neni potreba
+        if (phase != RoomPhase::GAME_SETUP || players[idx].ready) {
+            client.sendReply(Protocol::SToC::ERR_BAD_STATE);
+            return false;
         }
-        sender.sendReply(Protocol::SToC::ERR_BAD_STATE);
-        return false; // neznamy prikaz v setupu
+        return placeShips(idx, tokens[2]);
     }
 
-    if (phase == RoomPhase::BATTLE) {
-        if (op == Protocol::OpCode::FIRE) {
-            if (tokens.size() != 4) {
-                sender.sendReply(Protocol::SToC::ERR_SYNTAX);
-                return false; // spatny pocet params
-            }
-            return handleFire(sender, tokens[2], tokens[3]);
+    if (op == Protocol::OpCode::FIRE && tokens.size() == 4) {
+        if (phase != RoomPhase::BATTLE || onTurn != idx) {
+            client.sendReply(Protocol::SToC::ERR_BAD_STATE);
+            return false;
         }
-        sender.sendReply(Protocol::SToC::ERR_BAD_STATE);
-        return false; // neznamy prikaz v battle
+        if (disconIdx != -1) {
+            // souper je odpojen a hra stoji; klient to jeste nemusel vedet, takze to neni jeho chyba
+            client.sendReply(Protocol::SToC::ERR_PAUSED);
+            return true;
+        }
+        return fire(idx, tokens[2], tokens[3]);
     }
 
+    // znamy prikaz se spatnym poctem parametru, nebo prikaz, ktery do hry nepatri
+    const bool known = op == Protocol::OpCode::PING || op == Protocol::OpCode::PLACE_SHIPS ||
+                       op == Protocol::OpCode::FIRE;
+    client.sendReply(known ? Protocol::SToC::ERR_SYNTAX : Protocol::SToC::ERR_BAD_STATE);
     return false;
 }
 
-bool GameRoom::handlePlacement(ClientContext& sender, std::string_view shipData) {
-    bool isHost = (&sender == host);
-    if ((isHost && hostReady) || (!isHost && guestReady)) {
-        sender.sendReply(Protocol::SToC::ERR_BAD_STATE);
+bool GameRoom::placeShips(int idx, std::string_view shipData) {
+    Player& player = players[idx];
+    if (!parseFleet(shipData, player)) {
+        player.client->sendReply(Protocol::SToC::ERR_SHIPS_FAIL);
         return false;
     }
 
-    auto& board = isHost ? hostBoard : guestBoard;
-    int& shipCells = isHost ? hostShipsLeft : guestShipsLeft;
-    auto& shipHealth = isHost ? hostShipsHealth : guestShipsHealth;
+    player.client->sendReply(Protocol::SToC::ACK_SHIPS_OK);
+    std::cout << "[R#" << roomId << "] " << player.client->nickname << " placed ships" << std::endl;
 
-    shipCells = 0;
-    int shipId = 0;
-
-    auto ships = splitTokens(shipData, ';');
-    if (ships.empty()) {
-        sender.sendReply(Protocol::SToC::ERR_SHIPS_FAIL);
-        return false;
-    }
-
-    for (auto shipStr : ships) {
-        auto parts = splitTokens(shipStr, ',');
-        if (parts.size() != 4) {
-            sender.sendReply(Protocol::SToC::ERR_SHIPS_FAIL);
-            return false;
-        }
-
-        int x = -1, y = -1, len = -1;
-        std::from_chars(parts[0].data(), parts[0].data() + parts[0].size(), x);
-        std::from_chars(parts[1].data(), parts[1].data() + parts[1].size(), y);
-        std::from_chars(parts[2].data(), parts[2].data() + parts[2].size(), len);
-        char orient = parts[3].empty() ? '?' : parts[3][0];
-
-        if (x < 0 || x >= 10 || y < 0 || y >= 10 || len < 1 || len > 5 || (orient != 'H' && orient != 'V')) {
-            sender.sendReply(Protocol::SToC::ERR_SHIPS_FAIL);
-            return false;
-        }
-
-        for (int i = 0; i < len; i++) {
-            int cx = (orient == 'H') ? x + i : x;
-            int cy = (orient == 'V') ? y + i : y;
-            // kontrola bounds nebo kolizi
-            if (cx >= 10 || cy >= 10 || board[cy][cx] != '=') {
-                sender.sendReply(Protocol::SToC::ERR_SHIPS_FAIL);
-                return false;
-            }
-
-            // zakaz dotyku s jinou lodi
-            for (int dy = -1; dy <= 1; dy++) {
-                for (int dx = -1; dx <= 1; dx++) {
-                    int nx = cx + dx;
-                    int ny = cy + dy;
-                    if (nx >= 0 && nx < 10 && ny >= 0 && ny < 10) {
-                        char n = board[ny][nx];
-                        if (n != '=' && n != '0' + shipId) {
-                            sender.sendReply(Protocol::SToC::ERR_SHIPS_FAIL);
-                            return false;
-                        }
-                    }
-                }
-            }
-
-            board[cy][cx] = '0' + shipId;
-            shipCells++;
-        }
-
-        shipHealth[shipId] = len; // ulozeni zasazenych casti
-        shipId++;
-    }
-
-    if (isHost) hostReady = true;
-    else guestReady = true;
-
-    sender.sendReply(Protocol::SToC::ACK_SHIPS_OK);
-
-    if (hostReady && guestReady) {
+    if (players[0].ready && players[1].ready) {
         phase = RoomPhase::BATTLE;
-        actualPlayer = host;
-        std::string msg = std::string(Protocol::SToC::EVT_TURN) + " " + host->nickname + std::string(Protocol::DLM);
-        host->sendReply(msg);
-        guest->sendReply(msg);
+        onTurn = 0; // zacina host
+        if (disconIdx == -1) sendTurn(); // behem pauzy posle tah az reconnect
     }
     return true;
 }
 
-bool GameRoom::handleFire(ClientContext& sender, std::string_view xPos, std::string_view yPos) {
-    if (&sender != actualPlayer) { // kontrola zda je hrac na tahu
-        sender.sendReply(Protocol::SToC::ERR_BAD_STATE);
-        return false;
+// Naparsuje a zkontroluje flotilu "x,y,delka,H|V;...". Do out zapise jen pri uspechu.
+bool GameRoom::parseFleet(std::string_view shipData, Player& out) {
+    const auto ships = ProtocolHandler::split(shipData, ';');
+    if (ships.size() != Protocol::FLEET_SIZE) return false;
+
+    Board board{};
+    for (auto& row : board) row.fill('=');
+    auto missing = Protocol::SHIPS_OF_LENGTH; // kolik lodi dane delky jeste chybi
+    std::array<int, Protocol::FLEET_SIZE> health{};
+    int cells = 0;
+
+    for (size_t id = 0; id < ships.size(); id++) {
+        const auto parts = ProtocolHandler::split(ships[id], ',');
+        int x = 0, y = 0, len = 0;
+        if (parts.size() != 4 || !Protocol::parseInt(parts[0], x) || !Protocol::parseInt(parts[1], y) ||
+            !Protocol::parseInt(parts[2], len)) return false;
+        if (parts[3] != "H" && parts[3] != "V") return false;
+        if (len < 1 || len >= static_cast<int>(missing.size()) || missing[len] == 0) return false; // lod navic
+        missing[len]--;
+
+        const bool horizontal = parts[3] == "H";
+        const char mark = static_cast<char>('0' + id);
+        for (int i = 0; i < len; i++) {
+            const int cx = horizontal ? x + i : x;
+            const int cy = horizontal ? y : y + i;
+            if (!inBounds(cx, cy) || touchesOtherShip(board, cx, cy, mark)) return false;
+            board[cy][cx] = mark;
+        }
+        health[id] = len;
+        cells += len;
     }
 
-    // parse a validace souradnic
+    out.board = board;
+    out.shipHealth = health;
+    out.cellsLeft = cells;
+    out.ready = true;
+    return true;
+}
+
+bool GameRoom::fire(int idx, std::string_view xPos, std::string_view yPos) {
+    ClientContext& shooter = *players[idx].client;
+    Player& target = players[1 - idx];
+
     int x = -1, y = -1;
-    auto [p1, ec1] = std::from_chars(xPos.data(), xPos.data() + xPos.size(), x);
-    auto [p2, ec2] = std::from_chars(yPos.data(), yPos.data() + yPos.size(), y);
-
-    if (ec1 != std::errc() || ec2 != std::errc() ||
-        p1 != xPos.data() + xPos.size() || p2 != yPos.data() + yPos.size()) {
-        sender.sendReply(Protocol::SToC::ERR_SYNTAX);
+    if (!Protocol::parseInt(xPos, x) || !Protocol::parseInt(yPos, y)) {
+        shooter.sendReply(Protocol::SToC::ERR_SYNTAX);
+        return false;
+    }
+    if (!inBounds(x, y)) {
+        shooter.sendReply(Protocol::SToC::ERR_BOUNDS);
         return false;
     }
 
-    if (x < 0 || y < 0 || x >= 10 || y >= 10) {
-        sender.sendReply(Protocol::SToC::ERR_BOUNDS);
+    char& cell = target.board[y][x];
+    if (cell == 'X' || cell == 'O') { // sem uz se strilelo
+        shooter.sendReply(Protocol::SToC::ERR_ALREADY_SHOT);
         return false;
     }
-
-    bool isHost = (&sender == host);
-    ClientContext* opp = isHost ? guest : host;
-    auto& targetBoard = isHost ? guestBoard : hostBoard;
-    int& targetShips = isHost ? guestShipsLeft : hostShipsLeft;
-    auto& targetHealth = isHost ? guestShipsHealth : hostShipsHealth;
 
     std::string result = "MISS";
-    char cell = targetBoard[y][x];
-
-    if (cell >= '0' && cell <= '9') { // zasazena konkretni lod
-        targetBoard[y][x] = 'X';
-        targetShips--;
-
-        int id = cell - '0';
-        targetHealth[id]--;
-
-        if (targetHealth[id] == 0) {
+    if (cell == '=') {
+        cell = 'O';
+    } else { // zasah lode, v poli je jeji id
+        const int shipId = cell - '0';
+        cell = 'X';
+        target.cellsLeft--;
+        target.shipHealth[shipId]--;
+        result = "HIT";
+        if (target.shipHealth[shipId] == 0) {
             result = "SUNK";
+            markAroundSunk(target.board, x, y);
+        }
+    }
 
-            for (int dir = 0; dir < 4; dir++) {
-                int dx = (dir == 0) ? 1 : (dir == 1) ? -1 : 0;
-                int dy = (dir == 2) ? 1 : (dir == 3) ? -1 : 0;
-                int cx = x, cy = y;
-                while (cx >= 0 && cx < 10 && cy >= 0 && cy < 10 && targetBoard[cy][cx] == 'X') {
-                    for (int ny = cy - 1; ny <= cy + 1; ny++) {
-                        for (int nx = cx - 1; nx <= cx + 1; nx++) {
-                            if (nx >= 0 && nx < 10 && ny >= 0 && ny < 10 && targetBoard[ny][nx] == '=') {
-                                targetBoard[ny][nx] = 'O';
-                            }
-                        }
-                    }
-                    cx += dx;
-                    cy += dy;
+    const std::string pos = std::to_string(x) + " " + std::to_string(y) + " " + result + std::string(Protocol::DLM);
+    shooter.sendReply(std::string(Protocol::SToC::ACK_FIRE_RES) + " " + pos);
+    target.client->sendReply(std::string(Protocol::SToC::EVT_OPP_FIRED) + " " + pos);
+
+    if (target.cellsLeft == 0) {
+        const std::string winMsg = std::string(Protocol::SToC::EVT_GAME_OVER) + " " + shooter.nickname +
+                                   std::string(Protocol::DLM);
+        for (Player& p : players) p.client->sendReply(winMsg);
+        std::cout << "[R#" << roomId << "] " << shooter.nickname << " won" << std::endl;
+        phase = RoomPhase::FINISHED;
+    } else if (result == "MISS") {
+        onTurn = 1 - idx;
+        sendTurn();
+    }
+    return true;
+}
+
+void GameRoom::sendTurn() {
+    const std::string msg = std::string(Protocol::SToC::EVT_TURN) + " " + players[onTurn].client->nickname +
+                            std::string(Protocol::DLM);
+    for (Player& p : players) p.client->sendReply(msg);
+}
+
+// EVT SYNC_STATE <SETUP|BATTLE> <souper> <na tahu, v SETUP "-"> <moje pole> <pole soupere bez jeho lodi>
+std::string GameRoom::syncState(int idx) const {
+    const Player& me = players[idx];
+    const Player& opp = players[1 - idx];
+    const bool battle = phase == RoomPhase::BATTLE;
+
+    std::string msg(Protocol::SToC::EVT_SYNC_STATE);
+    msg += battle ? " BATTLE " : " SETUP ";
+    msg += opp.client->nickname + " ";
+    msg += battle ? players[onTurn].client->nickname : "-";
+    msg += ' ';
+    for (const auto& row : me.board) msg.append(row.begin(), row.end());
+    msg += ' ';
+    for (const auto& row : opp.board) {
+        for (char cell : row) msg += (cell == 'X' || cell == 'O') ? cell : '='; // lode soupere se neprozrazuji
+    }
+    msg += Protocol::DLM;
+    return msg;
+}
+
+// ---- vypadky ----
+
+void GameRoom::closeConnection(int idx) {
+    ClientContext& client = *players[idx].client;
+    epoll_event ev{}; // WSL potrebuje nenulovy ukazatel i pro DEL
+    epoll_ctl(epollFd, EPOLL_CTL_DEL, client.fd, &ev);
+    close(client.fd);
+    client.fd = -1;
+}
+
+// spojeni s hracem ztraceno (odpojeni, chyba cteni, dlouhe ticho) -> pauza a cekani na navrat
+void GameRoom::playerLost(int idx) {
+    closeConnection(idx);
+
+    if (disconIdx != -1) { // chybi uz oba hraci, neni na koho cekat
+        std::cout << "[R#" << roomId << "] both players lost, game aborted" << std::endl;
+        phase = RoomPhase::FINISHED;
+        return;
+    }
+
+    disconIdx = idx;
+    disconSince = Clock::now();
+    {
+        std::lock_guard lock(reconMutex);
+        waitingNick = players[idx].client->nickname;
+    }
+    players[1 - idx].client->sendReply(Protocol::SToC::EVT_OPP_DISC);
+    std::cout << "[R#" << roomId << "] " << players[idx].client->nickname << " lost, game paused (max " <<
+        Protocol::RECONNECT_TIMEOUT_SEC << " s)" << std::endl;
+}
+
+// prilis mnoho nevalidnich zprav nebo cizi data -> hrac je vyhozen a hra zrusena
+void GameRoom::kick(int idx) {
+    std::cerr << "[R#" << roomId << "] " << players[idx].client->nickname << " kicked, game aborted" << std::endl;
+    closeConnection(idx);
+    players[1 - idx].client->sendReply(Protocol::SToC::EVT_GAME_ABORT);
+    phase = RoomPhase::FINISHED;
+}
+
+void GameRoom::acceptReconnect() {
+    ClientContext* newClient = nullptr;
+    {
+        std::lock_guard lock(reconMutex);
+        newClient = std::exchange(reconClient, nullptr);
+    }
+    if (newClient == nullptr) return;
+
+    const int idx = disconIdx;
+    const int oldCid = players[idx].client->id;
+    players[idx].client = newClient;
+    disconIdx = -1;
+    onDrop(oldCid); // stary kontext uz nikdo nepouziva
+    watch(newClient);
+
+    newClient->sendReply(Protocol::SToC::ACK_RECONNECT);
+    newClient->sendReply(syncState(idx));
+    players[1 - idx].client->sendReply(Protocol::SToC::EVT_OPP_RECON);
+    if (phase == RoomPhase::BATTLE) sendTurn();
+    std::cout << "[R#" << roomId << "] " << newClient->nickname << " reconnected" << std::endl;
+}
+
+void GameRoom::checkTimeouts() {
+    const auto now = Clock::now();
+
+    if (disconIdx != -1 && now - disconSince >= std::chrono::seconds(Protocol::RECONNECT_TIMEOUT_SEC)) {
+        std::cout << "[R#" << roomId << "] " << players[disconIdx].client->nickname << " did not return, game aborted"
+            << std::endl;
+        players[1 - disconIdx].client->sendReply(Protocol::SToC::EVT_GAME_ABORT);
+        phase = RoomPhase::FINISHED;
+        return;
+    }
+
+    // hrac, od ktereho dlouho nic neprislo (ani PING), je nedostupny, i kdyz se TCP spojeni neukoncilo
+    for (int idx = 0; idx < 2 && phase != RoomPhase::FINISHED; idx++) {
+        const ClientContext& client = *players[idx].client;
+        if (client.fd != -1 && now - client.lastActivity > std::chrono::seconds(Protocol::CLIENT_TIMEOUT_SEC)) {
+            std::cout << "[R#" << roomId << "] " << client.nickname << " silent for " <<
+                Protocol::CLIENT_TIMEOUT_SEC << " s" << std::endl;
+            playerLost(idx);
+        }
+    }
+}
+
+// konec hry: pripojene hrace vrati do lobby, kontexty bez spojeni preda k odstraneni
+void GameRoom::finish() {
+    ClientContext* pending = nullptr;
+    {
+        std::lock_guard lock(reconMutex);
+        closed = true;
+        waitingNick.clear();
+        pending = std::exchange(reconClient, nullptr);
+    }
+
+    std::vector<int> back;
+    std::vector<int> dead;
+    if (pending != nullptr) {
+        // hrac se vracel do hry, ktera mezitim skoncila -> jeho LOGIN dokoncime jako bezne prihlaseni
+        pending->sendReply(std::string(Protocol::SToC::ACK_LOGIN) + " " + pending->nickname +
+                           std::string(Protocol::DLM));
+        back.push_back(pending->id);
+    }
+    for (Player& p : players) {
+        if (p.client->fd == -1) {
+            dead.push_back(p.client->id);
+        } else {
+            epoll_event ev{};
+            epoll_ctl(epollFd, EPOLL_CTL_DEL, p.client->fd, &ev);
+            back.push_back(p.client->id);
+        }
+    }
+
+    if (epollFd != -1) close(epollFd);
+    std::cout << "[R#" << roomId << "] closed" << std::endl;
+    onEnd(roomId, back, dead); // posledni krok vlakna, pak uz hra na kontexty nesahne
+}
+
+// ---- pomocne funkce ----
+
+bool GameRoom::inBounds(int x, int y) {
+    return x >= 0 && x < Protocol::BOARD_SIZE && y >= 0 && y < Protocol::BOARD_SIZE;
+}
+
+// je pole (x, y) obsazene, nebo sousedi (i rohem) s jinou lodi nez ship?
+bool GameRoom::touchesOtherShip(const Board& board, int x, int y, char ship) {
+    for (int ny = y - 1; ny <= y + 1; ny++) {
+        for (int nx = x - 1; nx <= x + 1; nx++) {
+            if (inBounds(nx, ny) && board[ny][nx] != '=' && board[ny][nx] != ship) return true;
+        }
+    }
+    return false;
+}
+
+// po potopeni oznaci okoli lode jako "vedle", lod tam byt nemuze
+void GameRoom::markAroundSunk(Board& board, int x, int y) {
+    const int dirs[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+    for (const auto& dir : dirs) {
+        // vsechna pole lode v jednom smeru od zasahu
+        for (int cx = x, cy = y; inBounds(cx, cy) && board[cy][cx] == 'X'; cx += dir[0], cy += dir[1]) {
+            for (int ny = cy - 1; ny <= cy + 1; ny++) {
+                for (int nx = cx - 1; nx <= cx + 1; nx++) {
+                    if (inBounds(nx, ny) && board[ny][nx] == '=') board[ny][nx] = 'O';
                 }
             }
-        } else {
-            result = "HIT";
-        }
-    } else if (cell == '=') {
-        targetBoard[y][x] = 'O';
-    }
-
-    std::string pos = std::to_string(x) + " " + std::to_string(y) + " " + result + std::string(Protocol::DLM);
-    sender.sendReply(std::string(Protocol::SToC::ACK_FIRE_RES) + " " + pos);
-    opp->sendReply(std::string(Protocol::SToC::EVT_OPP_FIRED) + " " + pos);
-
-    if (targetShips == 0) {
-        std::string winMsg = std::string(Protocol::SToC::EVT_GAME_OVER) + " " + sender.nickname + std::string(
-            Protocol::DLM);
-        host->sendReply(winMsg);
-        guest->sendReply(winMsg);
-        std::cout << "[R#" << roomId << "] " << sender.nickname << " won" << std::endl;
-        phase = RoomPhase::FINISHED;
-        return true;
-    }
-
-    if (result == "MISS") {
-        actualPlayer = opp;
-        std::string turnMsg = std::string(Protocol::SToC::EVT_TURN) + " " + actualPlayer->nickname + std::string(
-            Protocol::DLM);
-        host->sendReply(turnMsg);
-        guest->sendReply(turnMsg);
-    }
-
-    return true;
-}
-
-std::vector<std::string_view> GameRoom::splitTokens(std::string_view str, char dlm) {
-    std::vector<std::string_view> tokens;
-    size_t start = 0;
-    size_t end = str.find(dlm);
-    while (end != std::string_view::npos) {
-        if (end != start) tokens.push_back(str.substr(start, end - start));
-        start = end + 1;
-        end = str.find(dlm, start);
-    }
-    if (start < str.length()) tokens.push_back(str.substr(start));
-    return tokens;
-}
-
-std::string GameRoom::syncState(ClientContext* player) {
-    bool isHost = (player == host);
-    auto& hBoard = isHost ? hostBoard : guestBoard;
-    auto& oppBoard = isHost ? guestBoard : hostBoard;
-
-    std::string state = std::string(Protocol::SToC::EVT_SYNC_STATE) + " " + actualPlayer->nickname + " ";
-
-    for (int y = 0; y < 10; y++) {
-        for (int x = 0; x < 10; x++) state += hBoard[y][x];
-    }
-    state += " ";
-
-    // cenzura souperova pole
-    for (int y = 0; y < 10; y++) {
-        for (int x = 0; x < 10; x++) {
-            char cell = oppBoard[y][x];
-            if (cell >= '0' && cell <= '9') state += '=';
-            else state += cell;
         }
     }
-    state += "\r\n";
-    return state;
-}
-
-bool GameRoom::tryReconnect(ClientContext* newClientPtr, std::string_view reqNick) {
-    if (phase != RoomPhase::PAUSED_DISCONNECT || !disconPlayer) return false;
-    if (disconPlayer->nickname != reqNick) return false;
-
-    reconPlayer.store(newClientPtr); // atomicke predani z hlavniho vlakna
-    return true;
 }

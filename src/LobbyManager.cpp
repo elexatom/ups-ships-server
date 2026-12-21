@@ -6,10 +6,7 @@
 
 #include <algorithm>
 #include <iostream>
-#include <mutex>
 #include <sstream>
-#include <ostream>
-#include <utility>
 #include <sys/epoll.h>
 
 #include "Protocol.h"
@@ -28,9 +25,11 @@ bool LobbyManager::loginClient(ClientContext& client, std::string_view nick) {
     }
 
     std::string nickStr(nick);
+    if (rejoinGame(client, nickStr)) return true; // hrac se vraci do rozehrane hry
+
     if (activeNicknames.contains(nickStr)) {
         client.sendReply(Protocol::SToC::ERR_NICK_TAKEN);
-        return true; // neni poruseni protokolu
+        return true; // neni poruseni protokolu (klient po vypadku zkousi znovu, nez server stare spojeni zahodi)
     }
 
     client.nickname = nickStr;
@@ -43,6 +42,31 @@ bool LobbyManager::loginClient(ClientContext& client, std::string_view nick) {
     return true;
 }
 
+// Pokud hra ceka na navrat hrace s touto prezdivkou, preda ji novy kontext. Odpovi uz herni vlakno.
+bool LobbyManager::rejoinGame(ClientContext& client, const std::string& nick) {
+    for (auto& [roomId, game] : activeGames) {
+        if (!game->hasPlayer(nick)) continue;
+
+        // kontext pripravit predem, po uspesnem tryReconnect ho uz muze pouzivat herni vlakno
+        client.nickname = nick;
+        client.state = SessionState::IN_GAME;
+        client.currentRoomId = roomId;
+        if (!game->tryReconnect(&client)) { // hrac je stale pripojen nebo hra prave konci
+            client.nickname.clear();
+            client.state = SessionState::CONNECTED;
+            client.currentRoomId = -1;
+            return false;
+        }
+
+        epoll_event dummy{};
+        epoll_ctl(mainEpollFD, EPOLL_CTL_DEL, client.fd, &dummy); // soket dal cte herni vlakno
+        activeNicknames[nick] = client.id;
+        std::cout << "[AUTH] #" << client.id << " " << nick << " returns to room #" << roomId << std::endl;
+        return true;
+    }
+    return false;
+}
+
 void LobbyManager::logoutClient(ClientContext& client) {
     if (client.state == SessionState::WAITING_IN_ROOM) {
         rooms.erase(client.currentRoomId);
@@ -52,11 +76,6 @@ void LobbyManager::logoutClient(ClientContext& client) {
     if (nick != activeNicknames.end() && nick->second == client.id) {
         activeNicknames.erase(nick);
     }
-}
-
-std::vector<int> LobbyManager::takeDroppedClients() {
-    std::lock_guard lock(lobbyMutex);
-    return std::exchange(droppedClients, {});
 }
 
 void LobbyManager::sendRoomList(const ClientContext& client) const {
@@ -93,22 +112,6 @@ bool LobbyManager::createRoom(ClientContext& client, std::string_view roomName) 
 }
 
 bool LobbyManager::joinRoom(ClientContext& client, int roomId) {
-    // dohrane hry nicit mimo lobbyMutex
-    // destruktor joinuje vlakno, ktere muze cekat na zamek v gameEndCallback
-    std::vector<std::unique_ptr<GameRoom>> finishedGames;
-    {
-        std::lock_guard lock(lobbyMutex);
-        for (auto it = activeGames.begin(); it != activeGames.end();) {
-            if (it->second->isFinished()) {
-                finishedGames.push_back(std::move(it->second));
-                it = activeGames.erase(it);
-            } else ++it;
-        }
-    }
-    finishedGames.clear();
-
-    std::lock_guard lock(lobbyMutex);
-
     auto room = rooms.find(roomId);
     if (room == rooms.end()) {
         client.sendReply(Protocol::SToC::ERR_ROOM_UNKNOWN);
@@ -131,24 +134,22 @@ bool LobbyManager::joinRoom(ClientContext& client, int roomId) {
     std::string ack = std::string(Protocol::SToC::ACK_JOIN) + " " + std::to_string(roomId) + std::string(Protocol::DLM);
     client.sendReply(ack);
 
-    // fd handoff - odebrat z lobby epollu
+    // fd handoff - sokety hracu od ted cte herni vlakno
     epoll_event dummy{};
     epoll_ctl(mainEpollFD, EPOLL_CTL_DEL, hostClient.fd, &dummy);
     epoll_ctl(mainEpollFD, EPOLL_CTL_DEL, client.fd, &dummy);
 
-    // vytvoreni vlakna pro GameRoom
     auto game = std::make_unique<GameRoom>(
-        roomId, mainEpollFD, &hostClient, &client,
+        roomId, &hostClient, &client,
         [this](int cid) {
-            std::lock_guard cbLock(this->lobbyMutex);
-            this->droppedClients.push_back(cid);
+            std::lock_guard lock(eventMutex);
+            droppedClients.push_back(cid);
         },
-        [this](int finishedRoomId, int deadCid1, int deadCid2) {
-            std::lock_guard cbLock(this->lobbyMutex);
-            this->rooms.erase(finishedRoomId);
-
-            if (deadCid1 != -1) this->droppedClients.push_back(deadCid1);
-            if (deadCid2 != -1) this->droppedClients.push_back(deadCid2);
+        [this](int finishedRoomId, const std::vector<int>& back, const std::vector<int>& dead) {
+            std::lock_guard lock(eventMutex);
+            finishedRooms.push_back(finishedRoomId);
+            returnedClients.insert(returnedClients.end(), back.begin(), back.end());
+            droppedClients.insert(droppedClients.end(), dead.begin(), dead.end());
         }
     );
 
@@ -171,25 +172,34 @@ bool LobbyManager::leaveRoom(ClientContext& client) {
     return true;
 }
 
-bool LobbyManager::reconnectClient(ClientContext& client, std::string_view nick) {
-    std::lock_guard lock(lobbyMutex);
-    std::string nickName(nick);
-
-    for (auto& [id, game] : activeGames) {
-        if (game->tryReconnect(&client, nickName)) {
-            client.nickname = nickName;
-            client.state = SessionState::IN_GAME;
-            client.currentRoomId = id;
-            activeNicknames[nickName] = client.id;
-
-            // odregistrujeme noveho klienta z hlavniho epollu, protoze si ho bere GameRoom
-            epoll_event dummy{};
-            epoll_ctl(mainEpollFD, EPOLL_CTL_DEL, client.fd, &dummy);
-            return true;
-        }
+std::vector<int> LobbyManager::processGameEvents() {
+    std::vector<int> finished;
+    std::vector<int> returned;
+    std::vector<int> dropped;
+    {
+        std::lock_guard lock(eventMutex);
+        finished.swap(finishedRooms);
+        returned.swap(returnedClients);
+        dropped.swap(droppedClients);
     }
 
-    // nenalezeno
-    client.sendReply(Protocol::SToC::ERR_NO_SESSION);
-    return false;
+    for (int roomId : finished) {
+        rooms.erase(roomId);
+        activeGames.erase(roomId); // vlakno uz dobehlo (onEnd je jeho posledni krok), destruktor ho jen joinne
+    }
+
+    for (int cid : returned) { // navrat hracu do lobby
+        ClientContext& client = clients->at(cid);
+        client.state = SessionState::IN_LOBBY;
+        client.currentRoomId = -1;
+        client.lastActivity = std::chrono::steady_clock::now();
+
+        epoll_event ev{};
+        ev.data.fd = client.fd;
+        ev.events = EPOLLIN | EPOLLET | EPOLLRDHUP;
+        epoll_ctl(mainEpollFD, EPOLL_CTL_ADD, client.fd, &ev);
+        std::cout << "[LOBBY] " << client.tag() << " back in lobby" << std::endl;
+    }
+
+    return dropped;
 }
